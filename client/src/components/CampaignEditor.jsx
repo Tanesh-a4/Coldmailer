@@ -558,9 +558,15 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
                             onChange={() => toggleSelectContact(c.id)} 
                           />
                         </td>
-                        <td>{c.first_name} {c.last_name}</td>
-                        <td>{c.email}</td>
-                        <td>{c.company_name}</td>
+                        <td style={{ maxWidth: '160px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${c.first_name || ''} ${c.last_name || ''}`}>
+                          {c.first_name || c.last_name ? `${c.first_name || ''} ${c.last_name || ''}`.trim() : '-'}
+                        </td>
+                        <td style={{ maxWidth: '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.email}>
+                          {c.email}
+                        </td>
+                        <td style={{ maxWidth: '160px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.company_name || '-'}>
+                          {c.company_name || '-'}
+                        </td>
                         <td>
                           <span className={`badge ${c.mx_valid ? 'badge-green' : 'badge-rose'}`}>
                             {c.mx_valid ? 'Valid MX' : 'No MX'}

@@ -188,28 +188,43 @@ export default function ContactsManager() {
                 </tr>
               </thead>
               <tbody>
-                {filteredContacts.map((c) => (
-                  <tr key={c.id}>
-                    <td style={{ fontWeight: 600 }}>{c.first_name} {c.last_name}</td>
-                    <td>{c.email}</td>
-                    <td>
-                      <div>{c.company_name || '-'}</div>
-                      <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>{c.title}</div>
-                    </td>
-                    <td>
-                      <span className={`badge ${c.mx_valid ? 'badge-green' : 'badge-rose'}`}>
-                        {c.mx_valid ? 'MX Active' : 'Invalid MX'}
-                      </span>
-                    </td>
-                    <td>
-                      {c.is_unsubscribed ? (
-                        <span className="badge badge-amber">Unsubscribed</span>
-                      ) : (
-                        <span className="badge badge-blue">Ready</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                {filteredContacts.map((c) => {
+                  const fullName = `${c.first_name || ''} ${c.last_name || ''}`.trim();
+                  return (
+                    <tr key={c.id}>
+                      <td style={{ fontWeight: 600, maxWidth: '200px' }} title={fullName}>
+                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {fullName || <span style={{ color: '#64748b' }}>-</span>}
+                        </div>
+                      </td>
+                      <td style={{ maxWidth: '220px' }} title={c.email}>
+                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {c.email}
+                        </div>
+                      </td>
+                      <td style={{ maxWidth: '220px' }}>
+                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.company_name || '-'}>
+                          {c.company_name || '-'}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.title}>
+                          {c.title}
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`badge ${c.mx_valid ? 'badge-green' : 'badge-rose'}`}>
+                          {c.mx_valid ? 'MX Active' : 'Invalid MX'}
+                        </span>
+                      </td>
+                      <td>
+                        {c.is_unsubscribed ? (
+                          <span className="badge badge-amber">Unsubscribed</span>
+                        ) : (
+                          <span className="badge badge-blue">Ready</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

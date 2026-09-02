@@ -150,6 +150,51 @@ def get_account_safety(user: dict = Depends(verify_authenticated_user)):
     return check_google_account_safety(from_email)
 
 # --- 2. Contacts API ---
+def sanitize_contact_metadata(first_name: str, last_name: str, company_name: str, title: str, email: str):
+    """Sanitizes incoming contact metadata to filter out corrupted CSV rows, email dumps, and oversized strings."""
+    def sanitize_name(name_str: str) -> str:
+        if not name_str:
+            return ""
+        s = str(name_str).strip().lstrip("@").strip()
+        # Bad if contains @, .com, .in, URLs, commas, or too long
+        if "@" in s or ".com" in s.lower() or ".in" in s.lower() or "http" in s.lower() or len(s) > 40 or "," in s:
+            return ""
+        return s
+
+    def sanitize_company(comp_str: str, em: str) -> str:
+        s = str(comp_str).strip().lstrip("@").strip() if comp_str else ""
+        is_bad = (
+            "@" in s or 
+            len(s) > 60 or 
+            ("," in s and (".com" in s.lower() or ".in" in s.lower() or ".org" in s.lower())) or 
+            len(re.findall(r'\.[a-z]{2,}', s.lower())) > 1
+        )
+        if is_bad:
+            if em and "@" in em:
+                try:
+                    domain_part = em.split("@")[1].split(".")[0]
+                    if domain_part.lower() not in ["gmail", "yahoo", "hotmail", "rediffmail", "outlook", "proton", "icloud"]:
+                        return domain_part.capitalize()
+                except Exception:
+                    pass
+            return ""
+        return s
+
+    def sanitize_title(title_str: str) -> str:
+        if not title_str:
+            return ""
+        s = str(title_str).strip()
+        if "@" in s or len(s) > 80:
+            return ""
+        return s
+
+    clean_first = sanitize_name(first_name)
+    clean_last = sanitize_name(last_name)
+    clean_comp = sanitize_company(company_name, email)
+    clean_title = sanitize_title(title)
+
+    return clean_first, clean_last, clean_comp, clean_title
+
 @router.get("/contacts")
 def get_contacts(user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
@@ -169,6 +214,10 @@ def create_contact(contact: ContactCreate, user: dict = Depends(verify_authentic
     conn = get_db()
     cursor = conn.cursor()
     
+    clean_fn, clean_ln, clean_co, clean_title = sanitize_contact_metadata(
+        contact.first_name or "", contact.last_name or "", contact.company_name or "", contact.title or "", contact.email
+    )
+
     mx_info = check_domain_mx(contact.email)
     mx_valid = 1 if mx_info.get("valid") else 0
 
@@ -177,14 +226,14 @@ def create_contact(contact: ContactCreate, user: dict = Depends(verify_authentic
             cursor.execute("""
                 INSERT INTO contacts (user_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url, mx_valid)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (u_id, contact.first_name, contact.last_name, contact.email, contact.company_name,
-                  contact.title, contact.phone, contact.stage, contact.linkedin_url, mx_valid))
+            """, (u_id, clean_fn, clean_ln, contact.email, clean_co,
+                  clean_title, contact.phone, contact.stage, contact.linkedin_url, mx_valid))
         else:
             cursor.execute("""
                 INSERT INTO contacts (user_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url, mx_valid)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (u_id, contact.first_name, contact.last_name, contact.email, contact.company_name,
-                  contact.title, contact.phone, contact.stage, contact.linkedin_url, mx_valid))
+            """, (u_id, clean_fn, clean_ln, contact.email, clean_co,
+                  clean_title, contact.phone, contact.stage, contact.linkedin_url, mx_valid))
         conn.commit()
         contact_id = cursor.lastrowid
         conn.close()
@@ -256,6 +305,11 @@ async def upload_contacts_csv(file: UploadFile = File(...), user: dict = Depends
         phone = get_val(["phone", "mobile", "contact"])
         stage = get_val(["stage", "status", "lead stage"])
         linkedin_url = get_val(["person linkedin url", "linkedin", "linkedin_url"])
+
+        # Sanitize metadata to prevent garbage data / dumped email strings
+        first_name, last_name, company_name, title = sanitize_contact_metadata(
+            first_name, last_name, company_name, title, email
+        )
 
         try:
             # Check existing contact for MDM deduplication
