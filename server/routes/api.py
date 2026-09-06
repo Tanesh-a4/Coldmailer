@@ -8,9 +8,10 @@ from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Response, 
 from pydantic import BaseModel
 
 from server.database import get_db, get_setting, set_setting, log_event, recalculate_queue_schedule_times, IS_POSTGRES
-from server.services.anti_spam import analyze_email_content, personalize_template, check_google_account_safety
+from server.services.anti_spam import analyze_email_content, personalize_template, check_google_account_safety, resolve_spintax
 from server.services.domain_checker import check_domain_mx, audit_sender_domain
 from server.services.email_worker import worker, send_single_email
+from server.services.ai_service import generate_icebreaker, improve_email_copy, generate_subject_lines, generate_followup
 from server.auth import create_access_token, get_admin_credentials, verify_authenticated_user
 
 router = APIRouter(prefix="/api")
@@ -25,6 +26,21 @@ class ContactCreate(BaseModel):
     phone: Optional[str] = ""
     stage: Optional[str] = ""
     linkedin_url: Optional[str] = ""
+
+class ContactUpdate(BaseModel):
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    company_name: Optional[str] = None
+    title: Optional[str] = None
+    phone: Optional[str] = None
+    stage: Optional[str] = None
+    linkedin_url: Optional[str] = None
+
+class ContactBulkDelete(BaseModel):
+    contact_ids: List[int]
+
+class SpintaxPreviewRequest(BaseModel):
+    text: str
 
 class CampaignCreate(BaseModel):
     name: str
@@ -63,6 +79,51 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     new_username: str
     new_password: str
+
+class SmtpAccountCreate(BaseModel):
+    smtp_host: str
+    smtp_port: int
+    smtp_user: str
+    smtp_pass: str
+    from_name: str
+    from_email: str
+    daily_limit: Optional[int] = 150
+    is_active: Optional[int] = 1
+
+class SmtpAccountUpdate(BaseModel):
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[int] = None
+    smtp_user: Optional[str] = None
+    smtp_pass: Optional[str] = None
+    from_name: Optional[str] = None
+    from_email: Optional[str] = None
+    daily_limit: Optional[int] = None
+    is_active: Optional[int] = None
+
+class AiIcebreakerRequest(BaseModel):
+    first_name: Optional[str] = ""
+    company_name: Optional[str] = ""
+    title: Optional[str] = ""
+    tone: Optional[str] = "casual"
+
+class AiImproveCopyRequest(BaseModel):
+    subject: str
+    body: str
+    tone: Optional[str] = "direct"
+
+class AiSubjectLinesRequest(BaseModel):
+    content: str
+    company_name: Optional[str] = ""
+
+class AiFollowupRequest(BaseModel):
+    step_type: str
+    subject: str
+
+class CampaignStepCreate(BaseModel):
+    step_number: int
+    delay_days: int
+    subject: str
+    body_html: str
 
 # --- 0. Authentication Routes ---
 @router.post("/auth/login")
@@ -196,14 +257,20 @@ def sanitize_contact_metadata(first_name: str, last_name: str, company_name: str
     return clean_first, clean_last, clean_comp, clean_title
 
 @router.get("/contacts")
-def get_contacts(user: dict = Depends(verify_authenticated_user)):
+def get_contacts(limit: Optional[int] = 50000, user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
     conn = get_db()
     cursor = conn.cursor()
     if IS_POSTGRES:
-        cursor.execute("SELECT * FROM contacts WHERE user_id = %s ORDER BY id DESC LIMIT 500", (u_id,))
+        if limit and limit > 0:
+            cursor.execute("SELECT * FROM contacts WHERE user_id = %s ORDER BY id DESC LIMIT %s", (u_id, limit))
+        else:
+            cursor.execute("SELECT * FROM contacts WHERE user_id = %s ORDER BY id DESC", (u_id,))
     else:
-        cursor.execute("SELECT * FROM contacts WHERE user_id = ? ORDER BY id DESC LIMIT 500", (u_id,))
+        if limit and limit > 0:
+            cursor.execute("SELECT * FROM contacts WHERE user_id = ? ORDER BY id DESC LIMIT ?", (u_id, limit))
+        else:
+            cursor.execute("SELECT * FROM contacts WHERE user_id = ? ORDER BY id DESC", (u_id,))
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
@@ -241,6 +308,138 @@ def create_contact(contact: ContactCreate, user: dict = Depends(verify_authentic
     except Exception as e:
         conn.close()
         raise HTTPException(status_code=400, detail=f"Email '{contact.email}' already exists or invalid.")
+
+@router.delete("/contacts/{contact_id}")
+def delete_contact(contact_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT id FROM contacts WHERE id = %s AND user_id = %s", (contact_id, u_id))
+    else:
+        cursor.execute("SELECT id FROM contacts WHERE id = ? AND user_id = ?", (contact_id, u_id))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Contact not found")
+
+    if IS_POSTGRES:
+        cursor.execute("DELETE FROM campaign_contacts WHERE contact_id = %s", (contact_id,))
+        cursor.execute("DELETE FROM contacts WHERE id = %s AND user_id = %s", (contact_id, u_id))
+    else:
+        cursor.execute("DELETE FROM campaign_contacts WHERE contact_id = ?", (contact_id,))
+        cursor.execute("DELETE FROM contacts WHERE id = ? AND user_id = ?", (contact_id, u_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Contact deleted successfully", "id": contact_id}
+
+@router.post("/contacts/bulk-delete")
+def bulk_delete_contacts(payload: ContactBulkDelete, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    if not payload.contact_ids:
+        return {"status": "success", "deleted_count": 0}
+
+    conn = get_db()
+    cursor = conn.cursor()
+    deleted_count = 0
+    for cid in payload.contact_ids:
+        if IS_POSTGRES:
+            cursor.execute("SELECT id FROM contacts WHERE id = %s AND user_id = %s", (cid, u_id))
+        else:
+            cursor.execute("SELECT id FROM contacts WHERE id = ? AND user_id = ?", (cid, u_id))
+        if cursor.fetchone():
+            if IS_POSTGRES:
+                cursor.execute("DELETE FROM campaign_contacts WHERE contact_id = %s", (cid,))
+                cursor.execute("DELETE FROM contacts WHERE id = %s AND user_id = %s", (cid, u_id))
+            else:
+                cursor.execute("DELETE FROM campaign_contacts WHERE contact_id = ?", (cid,))
+                cursor.execute("DELETE FROM contacts WHERE id = ? AND user_id = ?", (cid, u_id))
+            deleted_count += 1
+            
+    conn.commit()
+    conn.close()
+    return {"status": "success", "deleted_count": deleted_count}
+
+@router.put("/contacts/{contact_id}")
+def update_contact(contact_id: int, payload: ContactUpdate, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT * FROM contacts WHERE id = %s AND user_id = %s", (contact_id, u_id))
+    else:
+        cursor.execute("SELECT * FROM contacts WHERE id = ? AND user_id = ?", (contact_id, u_id))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Contact not found")
+
+    existing = dict(row)
+    fn = payload.first_name if payload.first_name is not None else existing.get("first_name", "")
+    ln = payload.last_name if payload.last_name is not None else existing.get("last_name", "")
+    co = payload.company_name if payload.company_name is not None else existing.get("company_name", "")
+    ti = payload.title if payload.title is not None else existing.get("title", "")
+    ph = payload.phone if payload.phone is not None else existing.get("phone", "")
+    st = payload.stage if payload.stage is not None else existing.get("stage", "")
+    li = payload.linkedin_url if payload.linkedin_url is not None else existing.get("linkedin_url", "")
+
+    if IS_POSTGRES:
+        cursor.execute("""
+            UPDATE contacts 
+            SET first_name = %s, last_name = %s, company_name = %s, title = %s, phone = %s, stage = %s, linkedin_url = %s
+            WHERE id = %s AND user_id = %s
+        """, (fn, ln, co, ti, ph, st, li, contact_id, u_id))
+    else:
+        cursor.execute("""
+            UPDATE contacts 
+            SET first_name = ?, last_name = ?, company_name = ?, title = ?, phone = ?, stage = ?, linkedin_url = ?
+            WHERE id = ? AND user_id = ?
+        """, (fn, ln, co, ti, ph, st, li, contact_id, u_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Contact updated successfully"}
+
+@router.get("/contacts/export-csv")
+def export_contacts_csv(user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT * FROM contacts WHERE user_id = %s ORDER BY id DESC", (u_id,))
+    else:
+        cursor.execute("SELECT * FROM contacts WHERE user_id = ? ORDER BY id DESC", (u_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["ID", "Email", "First Name", "Last Name", "Company", "Title", "Phone", "Stage", "LinkedIn URL", "MX Valid", "Unsubscribed", "Created At"])
+    for r in rows:
+        writer.writerow([
+            r.get("id"),
+            r.get("email"),
+            r.get("first_name") or "",
+            r.get("last_name") or "",
+            r.get("company_name") or "",
+            r.get("title") or "",
+            r.get("phone") or "",
+            r.get("stage") or "",
+            r.get("linkedin_url") or "",
+            "Valid" if r.get("mx_valid") else "Invalid",
+            "Yes" if r.get("is_unsubscribed") else "No",
+            r.get("created_at") or ""
+        ])
+    output.seek(0)
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=coldmail_contacts.csv"}
+    )
+
+@router.post("/spintax/preview")
+def preview_spintax(payload: SpintaxPreviewRequest):
+    samples = [resolve_spintax(payload.text) for _ in range(3)]
+    return {"samples": samples}
 
 @router.post("/contacts/upload-csv")
 async def upload_contacts_csv(file: UploadFile = File(...), user: dict = Depends(verify_authenticated_user)):
@@ -839,3 +1038,196 @@ def unsubscribe_recipient(email: str):
     </html>
     """
     return Response(content=html_content, media_type="text/html")
+
+# --- 8. AI Outreach Assistant Endpoints ---
+@router.post("/ai/icebreaker")
+def get_ai_icebreaker(req: AiIcebreakerRequest):
+    contact_dict = {
+        "first_name": req.first_name,
+        "company_name": req.company_name,
+        "title": req.title
+    }
+    icebreaker = generate_icebreaker(contact_dict, tone=req.tone or "casual")
+    return {"status": "success", "icebreaker": icebreaker}
+
+@router.post("/ai/improve-copy")
+def get_improved_copy(req: AiImproveCopyRequest):
+    result = improve_email_copy(req.subject, req.body, tone=req.tone or "direct")
+    return {"status": "success", "data": result}
+
+@router.post("/ai/subject-lines")
+def get_subject_lines(req: AiSubjectLinesRequest):
+    subjects = generate_subject_lines(req.content, company_name=req.company_name)
+    return {"status": "success", "subjects": subjects}
+
+@router.post("/ai/follow-up")
+def get_ai_followup(req: AiFollowupRequest):
+    result = generate_followup(req.step_type, req.subject)
+    return {"status": "success", "data": result}
+
+# --- 9. Multi-Inbox SMTP Accounts ---
+@router.get("/smtp-accounts")
+def list_smtp_accounts(user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT id, user_id, smtp_host, smtp_port, smtp_user, from_name, from_email, daily_limit, sent_today, is_active, created_at FROM smtp_accounts WHERE user_id = %s ORDER BY id ASC", (u_id,))
+    else:
+        cursor.execute("SELECT id, user_id, smtp_host, smtp_port, smtp_user, from_name, from_email, daily_limit, sent_today, is_active, created_at FROM smtp_accounts WHERE user_id = ? ORDER BY id ASC", (u_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+@router.post("/smtp-accounts")
+def create_smtp_account(acc: SmtpAccountCreate, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("""
+            INSERT INTO smtp_accounts (user_id, smtp_host, smtp_port, smtp_user, smtp_pass, from_name, from_email, daily_limit, is_active)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, (u_id, acc.smtp_host, acc.smtp_port, acc.smtp_user, acc.smtp_pass, acc.from_name, acc.from_email, acc.daily_limit, acc.is_active))
+    else:
+        cursor.execute("""
+            INSERT INTO smtp_accounts (user_id, smtp_host, smtp_port, smtp_user, smtp_pass, from_name, from_email, daily_limit, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (u_id, acc.smtp_host, acc.smtp_port, acc.smtp_user, acc.smtp_pass, acc.from_name, acc.from_email, acc.daily_limit, acc.is_active))
+    conn.commit()
+    new_id = cursor.lastrowid
+    conn.close()
+    return {"status": "success", "id": new_id, "message": "SMTP account added successfully"}
+
+@router.put("/smtp-accounts/{acc_id}")
+def update_smtp_account(acc_id: int, acc: SmtpAccountUpdate, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT * FROM smtp_accounts WHERE id = %s AND user_id = %s", (acc_id, u_id))
+    else:
+        cursor.execute("SELECT * FROM smtp_accounts WHERE id = ? AND user_id = ?", (acc_id, u_id))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="SMTP account not found")
+    
+    cur = dict(row)
+    host = acc.smtp_host if acc.smtp_host is not None else cur["smtp_host"]
+    port = acc.smtp_port if acc.smtp_port is not None else cur["smtp_port"]
+    user_name = acc.smtp_user if acc.smtp_user is not None else cur["smtp_user"]
+    password = acc.smtp_pass if acc.smtp_pass is not None else cur["smtp_pass"]
+    fn = acc.from_name if acc.from_name is not None else cur["from_name"]
+    fe = acc.from_email if acc.from_email is not None else cur["from_email"]
+    limit = acc.daily_limit if acc.daily_limit is not None else cur.get("daily_limit", 150)
+    act = acc.is_active if acc.is_active is not None else cur.get("is_active", 1)
+
+    if IS_POSTGRES:
+        cursor.execute("""
+            UPDATE smtp_accounts 
+            SET smtp_host = %s, smtp_port = %s, smtp_user = %s, smtp_pass = %s, from_name = %s, from_email = %s, daily_limit = %s, is_active = %s
+            WHERE id = %s AND user_id = %s
+        """, (host, port, user_name, password, fn, fe, limit, act, acc_id, u_id))
+    else:
+        cursor.execute("""
+            UPDATE smtp_accounts 
+            SET smtp_host = ?, smtp_port = ?, smtp_user = ?, smtp_pass = ?, from_name = ?, from_email = ?, daily_limit = ?, is_active = ?
+            WHERE id = ? AND user_id = ?
+        """, (host, port, user_name, password, fn, fe, limit, act, acc_id, u_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "SMTP account updated"}
+
+@router.delete("/smtp-accounts/{acc_id}")
+def delete_smtp_account(acc_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("DELETE FROM smtp_accounts WHERE id = %s AND user_id = %s", (acc_id, u_id))
+    else:
+        cursor.execute("DELETE FROM smtp_accounts WHERE id = ? AND user_id = ?", (acc_id, u_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "SMTP account deleted"}
+
+@router.post("/smtp-accounts/{acc_id}/test")
+def test_specific_smtp(acc_id: int, req: TestSmtpRequest, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT * FROM smtp_accounts WHERE id = %s AND user_id = %s", (acc_id, u_id))
+    else:
+        cursor.execute("SELECT * FROM smtp_accounts WHERE id = ? AND user_id = ?", (acc_id, u_id))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="SMTP account not found")
+    
+    acc = dict(row)
+    try:
+        if acc["smtp_port"] == 465:
+            server = smtplib.SMTP_SSL(acc["smtp_host"], acc["smtp_port"], timeout=10)
+        else:
+            server = smtplib.SMTP(acc["smtp_host"], acc["smtp_port"], timeout=10)
+            server.starttls()
+        server.login(acc["smtp_user"], acc["smtp_pass"])
+        
+        msg = f"From: {acc['from_name']} <{acc['from_email']}>\nTo: {req.test_email}\nSubject: [ColdMail] Multi-Inbox SMTP Test Successful!\n\nYour sender inbox {acc['from_email']} is fully configured and ready for outreach."
+        server.sendmail(acc["from_email"], req.test_email, msg)
+        server.quit()
+        return {"status": "success", "message": f"Test email sent successfully via {acc['from_email']}!"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"SMTP Error: {str(e)}")
+
+# --- 10. Campaign Sequence Steps ---
+@router.get("/campaigns/{campaign_id}/steps")
+def get_campaign_steps(campaign_id: int):
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT * FROM campaign_steps WHERE campaign_id = %s ORDER BY step_number ASC", (campaign_id,))
+    else:
+        cursor.execute("SELECT * FROM campaign_steps WHERE campaign_id = ? ORDER BY step_number ASC", (campaign_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+@router.post("/campaigns/{campaign_id}/steps")
+def create_or_update_step(campaign_id: int, step: CampaignStepCreate):
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT id FROM campaign_steps WHERE campaign_id = %s AND step_number = %s", (campaign_id, step.step_number))
+    else:
+        cursor.execute("SELECT id FROM campaign_steps WHERE campaign_id = ? AND step_number = ?", (campaign_id, step.step_number))
+    existing = cursor.fetchone()
+    if existing:
+        step_id = existing["id"] if isinstance(existing, dict) else existing[0]
+        if IS_POSTGRES:
+            cursor.execute("UPDATE campaign_steps SET delay_days = %s, subject = %s, body_html = %s WHERE id = %s", (step.delay_days, step.subject, step.body_html, step_id))
+        else:
+            cursor.execute("UPDATE campaign_steps SET delay_days = ?, subject = ?, body_html = ? WHERE id = ?", (step.delay_days, step.subject, step.body_html, step_id))
+    else:
+        if IS_POSTGRES:
+            cursor.execute("INSERT INTO campaign_steps (campaign_id, step_number, delay_days, subject, body_html) VALUES (%s, %s, %s, %s, %s)", (campaign_id, step.step_number, step.delay_days, step.subject, step.body_html))
+        else:
+            cursor.execute("INSERT INTO campaign_steps (campaign_id, step_number, delay_days, subject, body_html) VALUES (?, ?, ?, ?, ?)", (campaign_id, step.step_number, step.delay_days, step.subject, step.body_html))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": f"Step {step.step_number} saved"}
+
+@router.delete("/campaigns/{campaign_id}/steps/{step_id}")
+def delete_campaign_step(campaign_id: int, step_id: int):
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("DELETE FROM campaign_steps WHERE id = %s AND campaign_id = %s", (step_id, campaign_id))
+    else:
+        cursor.execute("DELETE FROM campaign_steps WHERE id = ? AND campaign_id = ?", (step_id, campaign_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Step deleted"}
+

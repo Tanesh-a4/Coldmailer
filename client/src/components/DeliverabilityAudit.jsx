@@ -46,32 +46,33 @@ export default function DeliverabilityAudit() {
       </div>
 
       <div className="glass-card" style={{ marginBottom: '24px' }}>
-        <form onSubmit={handleSearch} style={{ display: 'flex', gap: '12px' }}>
+        <form onSubmit={handleSearch} style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
           <input 
             type="text" 
             placeholder="Enter domain name (e.g. gmail.com, yourcompany.com)" 
             className="form-input" 
+            style={{ flex: '1 1 240px' }}
             value={domain} 
             onChange={e => setDomain(e.target.value)}
           />
-          <button type="submit" className="btn btn-primary" disabled={loading}>
+          <button type="submit" className="btn btn-primary" disabled={loading} style={{ whiteSpace: 'nowrap' }}>
             <RefreshCw size={16} /> Audit Domain
           </button>
         </form>
       </div>
 
-      {loading && <div style={{ color: '#94a3b8' }}>Analyzing DNS records for {domain}...</div>}
+      {loading && <div style={{ color: 'var(--text-muted)' }}>Analyzing DNS records for {domain}...</div>}
 
       {audit && !loading && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.5fr', gap: '24px' }}>
+        <div className="deliverability-grid">
           {/* Deliverability Health Card */}
           <div className="glass-card">
             <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '16px' }}>Domain Score</h3>
-            <div style={{ textAlign: 'center', padding: '24px 16px', background: 'rgba(15,23,42,0.8)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)' }}>
-              <div style={{ fontSize: '3rem', fontWeight: 800, color: audit.overall_score >= 80 ? '#10b981' : audit.overall_score >= 50 ? '#f59e0b' : '#f43f5e' }}>
+            <div style={{ textAlign: 'center', padding: '24px 16px', background: '#FDFBF8', borderRadius: 'var(--radius-md)', border: '1.5px solid rgba(139, 154, 110, 0.25)' }}>
+              <div style={{ fontSize: '3rem', fontWeight: 800, color: audit.overall_score >= 80 ? '#4E8B65' : audit.overall_score >= 50 ? '#D98C3F' : '#D15A5A' }}>
                 {audit.overall_score} / 100
               </div>
-              <div style={{ fontSize: '0.9rem', fontWeight: 700, color: '#f8fafc', marginTop: '6px' }}>
+              <div style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--text-main)', marginTop: '6px' }}>
                 {audit.health_status}
               </div>
             </div>
@@ -79,13 +80,13 @@ export default function DeliverabilityAudit() {
             <div style={{ marginTop: '20px' }}>
               <h4 style={{ fontSize: '0.85rem', fontWeight: 700, color: '#94a3b8', marginBottom: '8px' }}>Actionable Recommendations</h4>
               {audit.recommendations.length === 0 ? (
-                <div style={{ color: '#10b981', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <div style={{ color: '#4EBA9B', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <CheckCircle2 size={16} /> Your domain DNS records pass cold email deliverability checks!
                 </div>
               ) : (
                 <ul style={{ paddingLeft: '16px', fontSize: '0.85rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {audit.recommendations.map((rec, i) => (
-                    <li key={i} style={{ color: '#f59e0b' }}>{rec}</li>
+                    <li key={i} style={{ color: '#F6AD55' }}>{rec}</li>
                   ))}
                 </ul>
               )}
@@ -113,7 +114,7 @@ export default function DeliverabilityAudit() {
                   <span className={`badge ${audit.spf.status === 'Pass' ? 'badge-green' : 'badge-rose'}`}>{audit.spf.status}</span>
                 </div>
                 <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>{audit.spf.details}</div>
-                {audit.spf.record && <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#38bdf8', marginTop: '6px' }}>Record: {audit.spf.record}</div>}
+                {audit.spf.record && <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#8B9A6E', marginTop: '6px' }}>Record: {audit.spf.record}</div>}
               </div>
 
               {/* DMARC Check */}
@@ -123,7 +124,7 @@ export default function DeliverabilityAudit() {
                   <span className={`badge ${audit.dmarc.status === 'Pass' ? 'badge-green' : 'badge-rose'}`}>{audit.dmarc.status}</span>
                 </div>
                 <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>{audit.dmarc.details}</div>
-                {audit.dmarc.record && <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#38bdf8', marginTop: '6px' }}>Record: {audit.dmarc.record}</div>}
+                {audit.dmarc.record && <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#8B9A6E', marginTop: '6px' }}>Record: {audit.dmarc.record}</div>}
               </div>
             </div>
           </div>

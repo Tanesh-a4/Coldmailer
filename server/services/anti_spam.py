@@ -100,11 +100,17 @@ def analyze_email_content(subject: str, body_html: str) -> Dict[str, Any]:
     if not recommendations:
         recommendations.append("Your email content follows cold email deliverability best practices!")
 
+    # Determine standard status
+    status = "safe" if color == "green" else ("moderate" if color == "amber" else "high")
+
     return {
         "spam_score": final_score,
+        "score": final_score,
+        "status": status,
         "risk_level": risk_level,
         "color": color,
         "triggers_found": triggers_found,
+        "triggers": triggers_found,
         "recommendations": recommendations,
         "word_count": word_count,
         "link_count": len(links)
@@ -173,10 +179,49 @@ def html_to_plain_text(html_content: str) -> str:
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()
 
+import random
+
+def resolve_spintax(text: str) -> str:
+    """
+    Recursively resolves Spintax patterns like {Hello|Hi|Hey} or nested {Hi|{Good morning|Good day}}.
+    Protects {{Double Brace}} variables from being modified.
+    """
+    if not text:
+        return ""
+
+    protected = []
+    def save_double(match):
+        idx = len(protected)
+        protected.append(match.group(0))
+        return f"__DOUBLE_BRACE_{idx}__"
+
+    temp_text = re.sub(r'\{\{[^{}]*\}\}', save_double, text)
+
+    # Innermost single brackets {choice1|choice2}
+    spintax_pattern = re.compile(r'\{([^{}]+)\}')
+    
+    iterations = 0
+    while spintax_pattern.search(temp_text) and iterations < 20:
+        def pick_choice(match):
+            content = match.group(1)
+            choices = content.split('|')
+            return random.choice(choices)
+            
+        temp_text = spintax_pattern.sub(pick_choice, temp_text)
+        iterations += 1
+
+    for idx, original in enumerate(protected):
+        temp_text = temp_text.replace(f"__DOUBLE_BRACE_{idx}__", original)
+
+    return temp_text
+
 def personalize_template(template_str: str, contact: Dict[str, Any]) -> str:
-    """Replaces placeholders like {{First Name}} with contact values."""
+    """Resolves spintax and replaces placeholders like {{First Name}} with contact values."""
     if not template_str:
         return ""
+
+    # First resolve spintax copy variations
+    template_str = resolve_spintax(template_str)
 
     def replace_var(match):
         var_name = match.group(1).strip()

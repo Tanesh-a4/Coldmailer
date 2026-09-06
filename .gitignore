@@ -39,3 +39,4 @@ logs/
 .idea/
 .DS_Store
 Thumbs.db
+server/upload_allhr_contacts.py

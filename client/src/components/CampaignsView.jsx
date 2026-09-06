@@ -77,12 +77,12 @@ export default function CampaignsView({ onEditCampaign }) {
         </button>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: selectedCampaign ? '1fr 1fr' : '1fr', gap: '24px' }}>
+      <div className={selectedCampaign ? 'campaigns-view-layout' : ''}>
         {/* Campaign List */}
         <div className="glass-card">
           <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '16px' }}>Campaign Overview</h3>
           {campaigns.length === 0 ? (
-            <p style={{ color: '#64748b', padding: '16px 0' }}>No campaigns found.</p>
+            <p style={{ color: 'var(--text-muted)', padding: '16px 0' }}>No campaigns found.</p>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
               {campaigns.map((c) => {
@@ -99,15 +99,15 @@ export default function CampaignsView({ onEditCampaign }) {
 
                 return (
                   <div key={c.id} style={{ 
-                    background: 'rgba(15, 23, 42, 0.6)', 
-                    border: '1px solid var(--border-color)', 
+                    background: '#FDFBF8', 
+                    border: '1.5px solid rgba(139, 154, 110, 0.22)', 
                     borderRadius: 'var(--radius-md)', 
                     padding: '16px' 
                   }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
                       <div>
-                        <h4 style={{ fontSize: '1rem', fontWeight: 700 }}>{c.name}</h4>
-                        <span style={{ fontSize: '0.8rem', color: '#94a3b8' }}>Subject: {c.subject}</span>
+                        <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-main)' }}>{c.name}</h4>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Subject: {c.subject}</span>
                       </div>
                       <span className={`badge ${badgeClass}`}>
                         {c.status}
@@ -121,12 +121,12 @@ export default function CampaignsView({ onEditCampaign }) {
                         <span>{progressPct}%</span>
                       </div>
                       <div style={{ height: '6px', background: 'rgba(255,255,255,0.1)', borderRadius: '3px', overflow: 'hidden' }}>
-                        <div style={{ width: `${progressPct}%`, height: '100%', background: 'linear-gradient(to right, #38bdf8, #10b981)', transition: 'width 0.3s ease' }} />
+                        <div style={{ width: `${progressPct}%`, height: '100%', background: 'linear-gradient(to right, #8B9A6E, #4EBA9B)', transition: 'width 0.3s ease' }} />
                       </div>
                     </div>
 
                     {c.attachment_filename && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', color: '#38bdf8', marginBottom: '12px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', color: '#8B9A6E', marginBottom: '12px' }}>
                         <FileText size={14} /> PDF Attachment: {c.attachment_filename}
                       </div>
                     )}
@@ -174,7 +174,7 @@ export default function CampaignsView({ onEditCampaign }) {
               <button onClick={() => setSelectedCampaign(null)} className="btn btn-secondary" style={{ padding: '4px 8px', fontSize: '0.75rem' }}>Close</button>
             </div>
 
-            <h4 style={{ color: '#38bdf8', fontSize: '0.9rem', marginBottom: '12px' }}>
+            <h4 style={{ color: '#8B9A6E', fontSize: '0.9rem', marginBottom: '12px' }}>
               Campaign: {selectedCampaign.campaign.name}
             </h4>
 
@@ -201,16 +201,16 @@ export default function CampaignsView({ onEditCampaign }) {
                           {rec.send_status}
                         </span>
                       </td>
-                      <td style={{ color: rec.open_count > 0 ? '#10b981' : '#94a3b8', fontWeight: 600 }}>
+                      <td style={{ color: rec.open_count > 0 ? '#4EBA9B' : '#94a3b8', fontWeight: 600 }}>
                         {rec.open_count} opens
                       </td>
                       <td style={{ fontSize: '0.75rem' }}>
                         {rec.send_status === 'sent' ? (
-                          <span style={{ color: '#10b981' }}>Sent {rec.sent_at?.slice(0, 19).replace('T', ' ')}</span>
+                          <span style={{ color: '#4EBA9B' }}>Sent {rec.sent_at?.slice(0, 19).replace('T', ' ')}</span>
                         ) : rec.send_status === 'failed' ? (
-                          <span style={{ color: '#f43f5e' }}>{rec.error_message || 'Failed'}</span>
+                          <span style={{ color: '#FC8181' }}>{rec.error_message || 'Failed'}</span>
                         ) : (
-                          <span style={{ color: '#f59e0b' }}>⏰ Sched: {rec.scheduled_time ? rec.scheduled_time.slice(0, 19).replace('T', ' ') : 'Queued'}</span>
+                          <span style={{ color: '#F6AD55' }}>⏰ Sched: {rec.scheduled_time ? rec.scheduled_time.slice(0, 19).replace('T', ' ') : 'Queued'}</span>
                         )}
                       </td>
                     </tr>
@@ -226,7 +226,7 @@ export default function CampaignsView({ onEditCampaign }) {
               ) : (
                 selectedCampaign.logs.map((log) => (
                   <div key={log.id}>
-                    <span style={{ color: log.level === 'ERROR' ? '#f43f5e' : '#38bdf8' }}>[{log.timestamp?.slice(11, 19)}] [{log.level}]</span> {log.message}
+                    <span style={{ color: log.level === 'ERROR' ? '#FC8181' : '#8B9A6E' }}>[{log.timestamp?.slice(11, 19)}] [{log.level}]</span> {log.message}
                   </div>
                 ))
               )}

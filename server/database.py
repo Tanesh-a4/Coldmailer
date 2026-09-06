@@ -2,6 +2,11 @@ import sqlite3
 import os
 import datetime
 from typing import Dict, Any, List, Optional
+from dotenv import load_dotenv
+
+# Load .env file from project root or environment
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+load_dotenv()
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "data", "coldmail.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -182,6 +187,29 @@ def init_db():
             value TEXT,
             PRIMARY KEY (user_id, key)
         );
+        CREATE TABLE IF NOT EXISTS smtp_accounts (
+            id SERIAL PRIMARY KEY,
+            user_id TEXT DEFAULT 'default',
+            smtp_host TEXT NOT NULL,
+            smtp_port INTEGER NOT NULL,
+            smtp_user TEXT NOT NULL,
+            smtp_pass TEXT NOT NULL,
+            from_name TEXT NOT NULL,
+            from_email TEXT NOT NULL,
+            daily_limit INTEGER DEFAULT 150,
+            sent_today INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 1,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS campaign_steps (
+            id SERIAL PRIMARY KEY,
+            campaign_id INTEGER NOT NULL,
+            step_number INTEGER NOT NULL DEFAULT 1,
+            delay_days INTEGER NOT NULL DEFAULT 3,
+            subject TEXT NOT NULL,
+            body_html TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
         """)
     else:
         # SQLite schema
@@ -266,6 +294,33 @@ def init_db():
             PRIMARY KEY (user_id, key)
         )
         """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS smtp_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT DEFAULT 'default',
+            smtp_host TEXT NOT NULL,
+            smtp_port INTEGER NOT NULL,
+            smtp_user TEXT NOT NULL,
+            smtp_pass TEXT NOT NULL,
+            from_name TEXT NOT NULL,
+            from_email TEXT NOT NULL,
+            daily_limit INTEGER DEFAULT 150,
+            sent_today INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 1,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS campaign_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_id INTEGER NOT NULL,
+            step_number INTEGER NOT NULL DEFAULT 1,
+            delay_days INTEGER NOT NULL DEFAULT 3,
+            subject TEXT NOT NULL,
+            body_html TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
 
     conn.commit()
 
@@ -278,6 +333,16 @@ def init_db():
 
     try:
         cursor.execute("ALTER TABLE campaign_contacts ADD COLUMN scheduled_time TIMESTAMP;")
+    except Exception:
+        pass
+
+    try:
+        cursor.execute("ALTER TABLE campaign_contacts ADD COLUMN step_number INTEGER DEFAULT 1;")
+    except Exception:
+        pass
+
+    try:
+        cursor.execute("ALTER TABLE campaign_contacts ADD COLUMN next_step_at TIMESTAMP;")
     except Exception:
         pass
 

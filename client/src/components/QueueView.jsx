@@ -57,7 +57,7 @@ export default function QueueView() {
           <h1>Scheduled Email Queue</h1>
           <p>Live outbox monitor tracking pending dispatches, automated delays, and failures</p>
         </div>
-        <div style={{ display: 'flex', gap: '12px' }}>
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           <button onClick={handleRetryFailed} className="btn btn-secondary" style={{ padding: '8px 14px' }}>
             <RotateCcw size={16} /> Retry Failed Emails
           </button>
@@ -97,7 +97,7 @@ export default function QueueView() {
       {/* Queue Filter Bar & Search */}
       <div className="glass-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '16px' }}>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             {['', 'pending', 'sent', 'failed'].map((st) => (
               <button
                 key={st}
@@ -110,8 +110,8 @@ export default function QueueView() {
             ))}
           </div>
 
-          <div style={{ position: 'relative', width: '280px' }}>
-            <Search size={16} style={{ position: 'absolute', left: '12px', top: '12px', color: '#64748b' }} />
+          <div style={{ position: 'relative', flex: '1 1 240px', minWidth: '180px' }}>
+            <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#64748b' }} />
             <input 
               type="text" 
               placeholder="Search recipient or campaign..." 
@@ -150,7 +150,7 @@ export default function QueueView() {
                       <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>{item.email}</div>
                     </td>
                     <td>
-                      <div style={{ fontWeight: 600, color: '#38bdf8' }}>{item.campaign_name}</div>
+                      <div style={{ fontWeight: 600, color: '#8B9A6E' }}>{item.campaign_name}</div>
                       <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Delay: {item.min_delay_sec}-{item.max_delay_sec}s</div>
                     </td>
                     <td>
@@ -160,25 +160,25 @@ export default function QueueView() {
                     </td>
                     <td style={{ fontSize: '0.8rem' }}>
                       {item.send_status === 'sent' ? (
-                        <span style={{ color: '#10b981' }}>
+                        <span style={{ color: '#4EBA9B' }}>
                           Sent: {item.sent_at?.slice(0, 19).replace('T', ' ')}
                         </span>
                       ) : item.send_status === 'failed' ? (
-                        <span style={{ color: '#f43f5e' }}>
+                        <span style={{ color: '#FC8181' }}>
                           Failed: {item.sent_at?.slice(0, 19).replace('T', ' ') || 'Error'}
                         </span>
                       ) : (
-                        <span style={{ color: '#f59e0b', fontWeight: 600 }}>
+                        <span style={{ color: '#F6AD55', fontWeight: 600 }}>
                           ⏰ {item.scheduled_time ? item.scheduled_time.slice(0, 19).replace('T', ' ') : 'Queued (Awaiting Delay)'}
                         </span>
                       )}
                     </td>
                     <td>
-                      <span style={{ color: item.open_count > 0 ? '#10b981' : '#94a3b8', fontWeight: 600 }}>
+                      <span style={{ color: item.open_count > 0 ? '#4EBA9B' : '#94a3b8', fontWeight: 600 }}>
                         {item.open_count} opens
                       </span>
                     </td>
-                    <td style={{ fontSize: '0.75rem', color: item.error_message ? '#f43f5e' : '#64748b', maxWidth: '240px' }}>
+                    <td style={{ fontSize: '0.75rem', color: item.error_message ? '#FC8181' : '#64748b', maxWidth: '240px' }}>
                       {item.error_message || 'Clean'}
                     </td>
                   </tr>

@@ -8,7 +8,7 @@ from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from typing import Dict, Any, Optional
 
-from server.database import get_db, get_setting, log_event
+from server.database import get_db, get_setting, log_event, IS_POSTGRES
 from server.services.anti_spam import html_to_plain_text, personalize_template, append_unsubscribe_footer, check_google_account_safety
 
 class CampaignWorker:
@@ -199,13 +199,47 @@ def send_single_email(
     attachment_filename: Optional[str] = None,
     user_id: str = "default"
 ) -> (bool, str):
-    """Sends a single MIME multipart email with anti-spam headers and optional attachment."""
-    smtp_host = get_setting("SMTP_HOST", "smtp.gmail.com", user_id=user_id)
-    smtp_port = int(get_setting("SMTP_PORT", "587", user_id=user_id))
-    smtp_user = get_setting("SMTP_USER", "", user_id=user_id)
-    smtp_pass = get_setting("SMTP_PASS", "", user_id=user_id)
-    from_name = get_setting("FROM_NAME", "ColdMail Outreach", user_id=user_id)
-    from_email = get_setting("FROM_EMAIL", smtp_user, user_id=user_id)
+    # Check if user has active multi-inbox SMTP accounts configured
+    conn_pool = get_db()
+    cur_pool = conn_pool.cursor()
+    account_id = None
+    try:
+        if IS_POSTGRES:
+            cur_pool.execute("""
+                SELECT * FROM smtp_accounts 
+                WHERE user_id = %s AND is_active = 1 AND sent_today < daily_limit
+                ORDER BY sent_today ASC, id ASC
+                LIMIT 1
+            """, (user_id,))
+        else:
+            cur_pool.execute("""
+                SELECT * FROM smtp_accounts 
+                WHERE user_id = ? AND is_active = 1 AND sent_today < daily_limit
+                ORDER BY sent_today ASC, id ASC
+                LIMIT 1
+            """, (user_id,))
+        acc_row = cur_pool.fetchone()
+    except Exception:
+        acc_row = None
+    conn_pool.close()
+
+    if acc_row:
+        acc_dict = dict(acc_row)
+        account_id = acc_dict["id"]
+        smtp_host = acc_dict["smtp_host"]
+        smtp_port = int(acc_dict["smtp_port"])
+        smtp_user = acc_dict["smtp_user"]
+        smtp_pass = acc_dict["smtp_pass"]
+        from_name = acc_dict["from_name"]
+        from_email = acc_dict["from_email"]
+    else:
+        # Fallback to primary configured settings
+        smtp_host = get_setting("SMTP_HOST", "smtp.gmail.com", user_id=user_id)
+        smtp_port = int(get_setting("SMTP_PORT", "587", user_id=user_id))
+        smtp_user = get_setting("SMTP_USER", "", user_id=user_id)
+        smtp_pass = get_setting("SMTP_PASS", "", user_id=user_id)
+        from_name = get_setting("FROM_NAME", "ColdMail Outreach", user_id=user_id)
+        from_email = get_setting("FROM_EMAIL", smtp_user, user_id=user_id)
 
     if not smtp_user or not smtp_pass:
         return False, "SMTP credentials missing in Settings"
@@ -257,6 +291,19 @@ def send_single_email(
         server.login(smtp_user, smtp_pass)
         server.send_message(final_send_msg)
         server.quit()
+
+        if account_id:
+            try:
+                conn_inc = get_db()
+                cur_inc = conn_inc.cursor()
+                if IS_POSTGRES:
+                    cur_inc.execute("UPDATE smtp_accounts SET sent_today = sent_today + 1 WHERE id = %s", (account_id,))
+                else:
+                    cur_inc.execute("UPDATE smtp_accounts SET sent_today = sent_today + 1 WHERE id = ?", (account_id,))
+                conn_inc.commit()
+                conn_inc.close()
+            except Exception:
+                pass
 
         return True, ""
     except Exception as e:
