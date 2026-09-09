@@ -399,7 +399,7 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
     formData.append('file', file);
 
     try {
-      const res = await fetch(`${API_BASE}/api/campaigns/upload-attachment`, {
+      const res = await fetch(`${API_BASE}/api/attachments/upload`, {
         method: 'POST',
         body: formData
       });

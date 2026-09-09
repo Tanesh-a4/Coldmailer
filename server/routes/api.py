@@ -908,6 +908,7 @@ def delete_campaign(campaign_id: int, user: dict = Depends(verify_authenticated_
 
 # --- 4. File Upload (PDF Attachments) ---
 @router.post("/attachments/upload")
+@router.post("/campaigns/upload-attachment")
 async def upload_attachment(file: UploadFile = File(...)):
     if not file.filename.lower().endswith((".pdf", ".doc", ".docx")):
         raise HTTPException(status_code=400, detail="Only PDF and document attachments are supported.")
