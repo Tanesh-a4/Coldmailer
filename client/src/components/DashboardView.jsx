@@ -29,10 +29,11 @@ export default function DashboardView({ setActiveTab }) {
       const dataSafety = await resSafety.json();
       
       setStats(dataAnalytics);
-      setCampaigns(dataCampaigns);
+      setCampaigns(Array.isArray(dataCampaigns) ? dataCampaigns : []);
       setSafety(dataSafety);
     } catch (err) {
       console.error('Error fetching dashboard stats:', err);
+      setCampaigns([]);
     } finally {
       setLoading(false);
     }

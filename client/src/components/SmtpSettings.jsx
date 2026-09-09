@@ -21,6 +21,8 @@ export default function SmtpSettings() {
   const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
   // Primary Default SMTP Settings
+  const [emailProvider, setEmailProvider] = useState('smtp'); // 'smtp' | 'resend'
+  const [resendApiKey, setResendApiKey] = useState('');
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState(587);
   const [smtpUser, setSmtpUser] = useState('');
@@ -67,16 +69,28 @@ export default function SmtpSettings() {
       const res = await fetch(`${API_BASE}/api/settings`);
       const data = await res.json();
 
-      if (data.SMTP_HOST) setSmtpHost(data.SMTP_HOST);
-      if (data.SMTP_PORT) setSmtpPort(Number(data.SMTP_PORT));
-      if (data.SMTP_USER) {
-        setSmtpUser(data.SMTP_USER);
-        setTestEmail(data.SMTP_USER);
+      const host = data.smtp_host || data.SMTP_HOST;
+      const port = data.smtp_port || data.SMTP_PORT;
+      const user = data.smtp_user || data.SMTP_USER;
+      const pass = data.smtp_pass || data.SMTP_PASS;
+      const fName = data.from_name || data.FROM_NAME;
+      const fEmail = data.from_email || data.FROM_EMAIL;
+      const url = data.app_url || data.APP_URL;
+      const rKey = data.resend_api_key || data.RESEND_API_KEY;
+      const prov = data.email_provider || data.EMAIL_PROVIDER;
+
+      if (host) setSmtpHost(host);
+      if (port) setSmtpPort(Number(port));
+      if (user) {
+        setSmtpUser(user);
+        setTestEmail(user);
       }
-      if (data.SMTP_PASS) setSmtpPass(data.SMTP_PASS);
-      if (data.FROM_NAME) setFromName(data.FROM_NAME);
-      if (data.FROM_EMAIL) setFromEmail(data.FROM_EMAIL);
-      if (data.APP_URL) setAppUrl(data.APP_URL);
+      if (pass) setSmtpPass(pass);
+      if (fName) setFromName(fName);
+      if (fEmail) setFromEmail(fEmail);
+      if (url) setAppUrl(url);
+      if (rKey) setResendApiKey(rKey);
+      if (prov) setEmailProvider(prov);
 
       const currentAdmin = localStorage.getItem('coldmail_username') || 'admin';
       setNewUsername(currentAdmin);
@@ -114,7 +128,9 @@ export default function SmtpSettings() {
         smtp_pass: smtpPass,
         from_name: fromName,
         from_email: fromEmail,
-        app_url: appUrl
+        app_url: appUrl,
+        resend_api_key: resendApiKey,
+        email_provider: emailProvider
       };
 
       const res = await fetch(`${API_BASE}/api/settings`, {
@@ -125,7 +141,7 @@ export default function SmtpSettings() {
 
       if (!res.ok) throw new Error('Failed to save settings.');
 
-      setStatusMsg({ type: 'success', text: 'Primary SMTP settings updated successfully!' });
+      setStatusMsg({ type: 'success', text: 'Email engine settings updated successfully!' });
     } catch (err) {
       setStatusMsg({ type: 'error', text: err.message });
     } finally {
@@ -408,63 +424,140 @@ export default function SmtpSettings() {
         )}
       </div>
 
+      {/* Render / Cloud Hosting Alert Banner */}
+      <div style={{
+        background: '#FAF7EE',
+        border: '1.5px solid #D9C8A9',
+        borderRadius: 'var(--radius-md)',
+        padding: '16px 20px',
+        marginBottom: '24px',
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: '14px'
+      }}>
+        <ShieldCheck size={22} style={{ color: '#8B9A6E', flexShrink: 0, marginTop: '2px' }} />
+        <div style={{ fontSize: '0.85rem', color: 'var(--text-main)', lineHeight: '1.5' }}>
+          <strong style={{ color: '#5C6B45', fontSize: '0.9rem' }}>Deploying on Render or Cloud Hosting?</strong>
+          <p style={{ margin: '4px 0 8px 0', color: 'var(--text-muted)' }}>
+            Render blocks outbound traffic on standard SMTP ports (25, 465, 587) on Free Tier instances, which triggers <code>[Errno 101] Network is unreachable</code>.
+          </p>
+          <div style={{ background: '#FFFFFF', padding: '10px 14px', borderRadius: '8px', border: '1px solid rgba(139, 154, 110, 0.2)' }}>
+            <strong>How to send emails seamlessly:</strong>
+            <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+              <li><strong>Option 1 (Recommended):</strong> Switch Dispatch Engine to <strong>Resend REST API</strong> below. Resend gives 3,000 free emails/month, requires zero server config, and delivers over HTTPS port 443 with 100% uptime on Render.</li>
+              <li><strong>Option 2:</strong> Use an SMTP relay on <strong>Port 2525</strong> (e.g. Brevo, SendGrid, Mailjet).</li>
+              <li><strong>Option 3:</strong> Upgrade your Render web service to an Individual/Starter plan ($7/mo) to unlock outbound SMTP ports.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
       <div className="smtp-main-grid">
-        {/* Primary Default SMTP Form */}
+        {/* Primary Default Engine Form */}
         <div className="glass-card">
-          <h2 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '8px' }}>Primary / Fallback SMTP Configuration</h2>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '24px' }}>
-            Default credentials used for single-account dispatch or as fallback when no pool accounts are active.
+          <h2 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '8px' }}>Primary Outreach Engine & Credentials</h2>
+          <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '20px' }}>
+            Configure your delivery engine for campaigns and verification testing.
           </p>
 
           <form onSubmit={handleSave}>
-            <div className="smtp-host-port-grid">
-              <div className="form-group">
-                <label className="form-label">SMTP Host Server</label>
-                <input 
-                  type="text" 
-                  className="form-input" 
-                  value={smtpHost} 
-                  onChange={e => setSmtpHost(e.target.value)} 
-                  placeholder="smtp.gmail.com" 
-                  required 
-                />
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">Port</label>
-                <select className="form-select" value={smtpPort} onChange={e => setSmtpPort(Number(e.target.value))}>
-                  <option value={587}>587 (TLS / STARTTLS)</option>
-                  <option value={465}>465 (SSL)</option>
-                  <option value={25}>25 (Insecure)</option>
-                </select>
+            {/* Engine Selection Toggle */}
+            <div className="form-group" style={{ marginBottom: '20px', padding: '12px', background: 'rgba(139, 154, 110, 0.08)', borderRadius: '8px', border: '1px solid rgba(139, 154, 110, 0.2)' }}>
+              <label className="form-label" style={{ fontWeight: 700, marginBottom: '8px', display: 'block' }}>
+                Delivery Engine / Protocol
+              </label>
+              <div style={{ display: 'flex', gap: '20px', flexWrap: 'wrap' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600 }}>
+                  <input 
+                    type="radio" 
+                    name="email_provider" 
+                    value="smtp" 
+                    checked={emailProvider === 'smtp'} 
+                    onChange={() => setEmailProvider('smtp')} 
+                  />
+                  Standard SMTP (Gmail, Outlook, Custom)
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600, color: '#5C6B45' }}>
+                  <input 
+                    type="radio" 
+                    name="email_provider" 
+                    value="resend" 
+                    checked={emailProvider === 'resend'} 
+                    onChange={() => setEmailProvider('resend')} 
+                  />
+                  Resend REST API (HTTPS Port 443 — Recommended for Render)
+                </label>
               </div>
             </div>
 
-            <div className="smtp-user-pass-grid">
-              <div className="form-group">
-                <label className="form-label">SMTP Username / Email</label>
-                <input 
-                  type="email" 
-                  className="form-input" 
-                  value={smtpUser} 
-                  onChange={e => setSmtpUser(e.target.value)} 
-                  placeholder="your.email@gmail.com" 
-                  required 
-                />
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">SMTP App Password</label>
+            {emailProvider === 'resend' ? (
+              <div className="form-group" style={{ marginBottom: '18px' }}>
+                <label className="form-label">Resend API Key (starts with re_)</label>
                 <input 
                   type="password" 
                   className="form-input" 
-                  value={smtpPass} 
-                  onChange={e => setSmtpPass(e.target.value)} 
-                  placeholder="16-character App Password" 
-                  required 
+                  value={resendApiKey} 
+                  onChange={e => setResendApiKey(e.target.value)} 
+                  placeholder="re_123456789abcdef..." 
+                  required={emailProvider === 'resend'} 
                 />
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  Get your free API key at <a href="https://resend.com" target="_blank" rel="noreferrer" style={{ color: '#8B9A6E', textDecoration: 'underline', fontWeight: 600 }}>resend.com</a> (Free plan includes 3,000 emails/month with instant delivery).
+                </span>
               </div>
-            </div>
+            ) : (
+              <>
+                <div className="smtp-host-port-grid">
+                  <div className="form-group">
+                    <label className="form-label">SMTP Host Server</label>
+                    <input 
+                      type="text" 
+                      className="form-input" 
+                      value={smtpHost} 
+                      onChange={e => setSmtpHost(e.target.value)} 
+                      placeholder="smtp.gmail.com" 
+                      required={emailProvider === 'smtp'}
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label className="form-label">Port</label>
+                    <select className="form-select" value={smtpPort} onChange={e => setSmtpPort(Number(e.target.value))}>
+                      <option value={587}>587 (TLS / STARTTLS)</option>
+                      <option value={465}>465 (SSL)</option>
+                      <option value={2525}>2525 (Alternative TLS — Best for Render/Cloud)</option>
+                      <option value={25}>25 (Insecure)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="smtp-user-pass-grid">
+                  <div className="form-group">
+                    <label className="form-label">SMTP Username / Email</label>
+                    <input 
+                      type="email" 
+                      className="form-input" 
+                      value={smtpUser} 
+                      onChange={e => setSmtpUser(e.target.value)} 
+                      placeholder="your.email@gmail.com" 
+                      required={emailProvider === 'smtp'}
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label className="form-label">SMTP App Password</label>
+                    <input 
+                      type="password" 
+                      className="form-input" 
+                      value={smtpPass} 
+                      onChange={e => setSmtpPass(e.target.value)} 
+                      placeholder="16-character App Password" 
+                      required={emailProvider === 'smtp'}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="smtp-user-pass-grid">
               <div className="form-group">
@@ -505,7 +598,7 @@ export default function SmtpSettings() {
             </div>
 
             <button type="submit" className="btn btn-primary" disabled={saving} style={{ width: '100%' }}>
-              {saving ? <RefreshCw size={16} className="spin" /> : <Save size={16} />} Save Primary Credentials
+              {saving ? <RefreshCw size={16} className="spin" /> : <Save size={16} />} Save Engine Settings
             </button>
           </form>
         </div>

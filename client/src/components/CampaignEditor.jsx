@@ -103,13 +103,18 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
     try {
       const res = await fetch(`${API_BASE}/api/contacts`);
       const data = await res.json();
-      setContacts(data);
-      if (!editingCampaignId) {
-        const validIds = data.filter(c => c.mx_valid === 1 && c.is_unsubscribed === 0).map(c => c.id);
-        setSelectedContactIds(validIds);
+      if (Array.isArray(data)) {
+        setContacts(data);
+        if (!editingCampaignId) {
+          const validIds = data.filter(c => c.mx_valid === 1 && c.is_unsubscribed === 0).map(c => c.id);
+          setSelectedContactIds(validIds);
+        }
+      } else {
+        setContacts([]);
       }
     } catch (err) {
       console.error('Error fetching contacts:', err);
+      setContacts([]);
     }
   };
 

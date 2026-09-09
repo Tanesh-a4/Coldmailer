@@ -23,9 +23,10 @@ export default function QueueView() {
         : `${API_BASE}/api/queue`;
       const res = await fetch(url);
       const data = await res.json();
-      setQueue(data);
+      setQueue(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Error fetching email queue:', err);
+      setQueue([]);
     } finally {
       setLoading(false);
     }
@@ -40,15 +41,17 @@ export default function QueueView() {
     }
   };
 
-  const filteredQueue = queue.filter(item => 
+  const safeQueue = Array.isArray(queue) ? queue : [];
+
+  const filteredQueue = safeQueue.filter(item => 
     item.email?.toLowerCase().includes(search.toLowerCase()) ||
     item.first_name?.toLowerCase().includes(search.toLowerCase()) ||
     item.campaign_name?.toLowerCase().includes(search.toLowerCase())
   );
 
-  const pendingCount = queue.filter(i => i.send_status === 'pending').length;
-  const sentCount = queue.filter(i => i.send_status === 'sent').length;
-  const failedCount = queue.filter(i => i.send_status === 'failed').length;
+  const pendingCount = safeQueue.filter(i => i.send_status === 'pending').length;
+  const sentCount = safeQueue.filter(i => i.send_status === 'sent').length;
+  const failedCount = safeQueue.filter(i => i.send_status === 'failed').length;
 
   return (
     <div>

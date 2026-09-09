@@ -20,10 +20,15 @@ export default function DeliverabilityAudit() {
         : `${API_BASE}/api/domain-audit`;
       const res = await fetch(url);
       const data = await res.json();
-      setAudit(data);
-      setDomain(data.domain);
+      if (data && data.mx && Array.isArray(data.recommendations)) {
+        setAudit(data);
+        setDomain(data.domain || domainToTest);
+      } else {
+        setAudit(null);
+      }
     } catch (err) {
       console.error('Error running domain audit:', err);
+      setAudit(null);
     } finally {
       setLoading(false);
     }

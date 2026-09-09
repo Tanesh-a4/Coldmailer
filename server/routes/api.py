@@ -61,13 +61,15 @@ class SpamCheckRequest(BaseModel):
     body_html: str
 
 class SmtpSettingsModel(BaseModel):
-    smtp_host: str
-    smtp_port: int
-    smtp_user: str
-    smtp_pass: str
-    from_name: str
-    from_email: str
+    smtp_host: Optional[str] = "smtp.gmail.com"
+    smtp_port: Optional[int] = 587
+    smtp_user: Optional[str] = ""
+    smtp_pass: Optional[str] = ""
+    from_name: Optional[str] = "ColdMail Outreach"
+    from_email: Optional[str] = ""
     app_url: Optional[str] = "http://localhost:8000"
+    resend_api_key: Optional[str] = ""
+    email_provider: Optional[str] = "smtp"
 
 class TestSmtpRequest(BaseModel):
     test_email: str
@@ -947,46 +949,67 @@ def run_domain_audit(domain: Optional[str] = None, user: dict = Depends(verify_a
 @router.get("/settings")
 def get_smtp_settings(user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
+    host = get_setting("SMTP_HOST", "smtp.gmail.com", user_id=u_id)
+    port = int(get_setting("SMTP_PORT", "587", user_id=u_id))
+    user_val = get_setting("SMTP_USER", "", user_id=u_id)
+    pass_val = get_setting("SMTP_PASS", "", user_id=u_id)
+    f_name = get_setting("FROM_NAME", "ColdMail Outreach", user_id=u_id)
+    f_email = get_setting("FROM_EMAIL", "", user_id=u_id)
+    url_val = get_setting("APP_URL", "http://localhost:8000", user_id=u_id)
+    resend_key = get_setting("RESEND_API_KEY", "", user_id=u_id)
+    provider = get_setting("EMAIL_PROVIDER", "smtp", user_id=u_id)
     return {
-        "smtp_host": get_setting("SMTP_HOST", "smtp.gmail.com", user_id=u_id),
-        "smtp_port": int(get_setting("SMTP_PORT", "587", user_id=u_id)),
-        "smtp_user": get_setting("SMTP_USER", "", user_id=u_id),
-        "smtp_pass": get_setting("SMTP_PASS", "", user_id=u_id),
-        "from_name": get_setting("FROM_NAME", "ColdMail Outreach", user_id=u_id),
-        "from_email": get_setting("FROM_EMAIL", "", user_id=u_id),
-        "app_url": get_setting("APP_URL", "http://localhost:8000", user_id=u_id)
+        "smtp_host": host,
+        "smtp_port": port,
+        "smtp_user": user_val,
+        "smtp_pass": pass_val,
+        "from_name": f_name,
+        "from_email": f_email,
+        "app_url": url_val,
+        "resend_api_key": resend_key,
+        "email_provider": provider,
+        # Uppercase aliases for backward compatibility with frontend
+        "SMTP_HOST": host,
+        "SMTP_PORT": port,
+        "SMTP_USER": user_val,
+        "SMTP_PASS": pass_val,
+        "FROM_NAME": f_name,
+        "FROM_EMAIL": f_email,
+        "APP_URL": url_val,
+        "RESEND_API_KEY": resend_key,
+        "EMAIL_PROVIDER": provider
     }
 
 @router.post("/settings")
 def save_smtp_settings(settings: SmtpSettingsModel, user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
-    set_setting("SMTP_HOST", settings.smtp_host, user_id=u_id)
-    set_setting("SMTP_PORT", str(settings.smtp_port), user_id=u_id)
-    set_setting("SMTP_USER", settings.smtp_user, user_id=u_id)
-    set_setting("SMTP_PASS", settings.smtp_pass, user_id=u_id)
-    set_setting("FROM_NAME", settings.from_name, user_id=u_id)
-    set_setting("FROM_EMAIL", settings.from_email, user_id=u_id)
+    set_setting("SMTP_HOST", settings.smtp_host or "smtp.gmail.com", user_id=u_id)
+    set_setting("SMTP_PORT", str(settings.smtp_port or 587), user_id=u_id)
+    set_setting("SMTP_USER", settings.smtp_user or "", user_id=u_id)
+    set_setting("SMTP_PASS", settings.smtp_pass or "", user_id=u_id)
+    set_setting("FROM_NAME", settings.from_name or "ColdMail Outreach", user_id=u_id)
+    set_setting("FROM_EMAIL", settings.from_email or "", user_id=u_id)
     set_setting("APP_URL", settings.app_url or "http://localhost:8000", user_id=u_id)
+    set_setting("RESEND_API_KEY", settings.resend_api_key or "", user_id=u_id)
+    set_setting("EMAIL_PROVIDER", settings.email_provider or "smtp", user_id=u_id)
     return {"status": "saved"}
 
 @router.post("/smtp/test")
 def test_smtp_connection(req: TestSmtpRequest, user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
-    smtp_host = get_setting("SMTP_HOST", "smtp.gmail.com", user_id=u_id)
-    smtp_port = int(get_setting("SMTP_PORT", "587", user_id=u_id))
+    provider = get_setting("EMAIL_PROVIDER", "smtp", user_id=u_id).lower().strip()
+    resend_key = get_setting("RESEND_API_KEY", "", user_id=u_id).strip()
     smtp_user = get_setting("SMTP_USER", "", user_id=u_id)
-    smtp_pass = get_setting("SMTP_PASS", "", user_id=u_id)
-    from_name = get_setting("FROM_NAME", "ColdMail Outreach", user_id=u_id)
-    from_email = get_setting("FROM_EMAIL", smtp_user, user_id=u_id)
+    from_email = get_setting("FROM_EMAIL", smtp_user, user_id=u_id) or "onboarding@resend.dev"
 
-    if not smtp_user or not smtp_pass:
-        raise HTTPException(status_code=400, detail="SMTP credentials are empty. Please save your SMTP username and App Password first.")
+    if provider == "smtp" and not smtp_user and not resend_key:
+        raise HTTPException(status_code=400, detail="SMTP credentials are empty. Please save your SMTP username and App Password, or provide a Resend API key.")
 
     success, err_msg = send_single_email(
         recipient_email=req.test_email,
-        subject="🚀 ColdMail Test - SMTP Verification",
-        html_body=f"<h3>Hello!</h3><p>Your ColdMail SMTP configuration is working perfectly for <b>{from_email}</b>.</p>",
-        text_body="Hello!\nYour ColdMail SMTP configuration is working perfectly.",
+        subject="🚀 ColdMail Test - Verification Email",
+        html_body=f"<h3>Hello!</h3><p>Your ColdMail delivery configuration is working perfectly for <b>{from_email}</b>.</p>",
+        text_body="Hello!\nYour ColdMail delivery configuration is working perfectly.",
         unsubscribe_url="#",
         user_id=u_id
     )
@@ -994,7 +1017,7 @@ def test_smtp_connection(req: TestSmtpRequest, user: dict = Depends(verify_authe
     if success:
         return {"status": "success", "message": f"Test email sent successfully to {req.test_email}!"}
     else:
-        raise HTTPException(status_code=500, detail=f"SMTP Handshake Failed: {err_msg}")
+        raise HTTPException(status_code=500, detail=f"Email Handshake Failed: {err_msg}")
 
 # --- 7. Tracking Pixel & Unsubscribe Webhooks ---
 # 1x1 Transparent GIF Byte constant
@@ -1168,20 +1191,19 @@ def test_specific_smtp(acc_id: int, req: TestSmtpRequest, user: dict = Depends(v
         raise HTTPException(status_code=404, detail="SMTP account not found")
     
     acc = dict(row)
-    try:
-        if acc["smtp_port"] == 465:
-            server = smtplib.SMTP_SSL(acc["smtp_host"], acc["smtp_port"], timeout=10)
-        else:
-            server = smtplib.SMTP(acc["smtp_host"], acc["smtp_port"], timeout=10)
-            server.starttls()
-        server.login(acc["smtp_user"], acc["smtp_pass"])
-        
-        msg = f"From: {acc['from_name']} <{acc['from_email']}>\nTo: {req.test_email}\nSubject: [ColdMail] Multi-Inbox SMTP Test Successful!\n\nYour sender inbox {acc['from_email']} is fully configured and ready for outreach."
-        server.sendmail(acc["from_email"], req.test_email, msg)
-        server.quit()
+    success, err_msg = send_single_email(
+        recipient_email=req.test_email,
+        subject="🚀 [ColdMail] Multi-Inbox Test Verification",
+        html_body=f"<h3>Multi-Inbox Verified!</h3><p>Your sender inbox <b>{acc['from_email']}</b> is connected and ready for outreach rotation.</p>",
+        text_body=f"Multi-Inbox Verified! Your sender inbox {acc['from_email']} is connected.",
+        unsubscribe_url="#",
+        smtp_override=acc,
+        user_id=u_id
+    )
+    if success:
         return {"status": "success", "message": f"Test email sent successfully via {acc['from_email']}!"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"SMTP Error: {str(e)}")
+    else:
+        raise HTTPException(status_code=500, detail=f"SMTP Error: {err_msg}")
 
 # --- 10. Campaign Sequence Steps ---
 @router.get("/campaigns/{campaign_id}/steps")

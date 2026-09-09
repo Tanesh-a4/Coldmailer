@@ -16,9 +16,10 @@ export default function CampaignsView({ onEditCampaign }) {
     try {
       const res = await fetch(`${API_BASE}/api/campaigns`);
       const data = await res.json();
-      setCampaigns(data);
+      setCampaigns(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Error fetching campaigns:', err);
+      setCampaigns([]);
     } finally {
       setLoading(false);
     }

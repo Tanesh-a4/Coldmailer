@@ -1,6 +1,11 @@
 import dns.resolver
 from typing import Dict, Any, List
 
+# Resolver with explicit timeouts to prevent hung requests
+resolver = dns.resolver.Resolver()
+resolver.timeout = 3.0
+resolver.lifetime = 3.0
+
 def check_domain_mx(email: str) -> Dict[str, Any]:
     """Validates email format and inspects MX DNS records."""
     if not email or "@" not in email:
@@ -11,7 +16,7 @@ def check_domain_mx(email: str) -> Dict[str, Any]:
         return {"valid": False, "reason": "Missing domain"}
 
     try:
-        answers = dns.resolver.resolve(domain, 'MX')
+        answers = resolver.resolve(domain, 'MX')
         mx_records = [str(r.exchange) for r in answers]
         if mx_records:
             return {
@@ -44,7 +49,7 @@ def audit_sender_domain(domain: str) -> Dict[str, Any]:
 
     # 1. MX Check
     try:
-        mx_answers = dns.resolver.resolve(domain, 'MX')
+        mx_answers = resolver.resolve(domain, 'MX')
         mx_recs = [str(r.exchange) for r in mx_answers]
         results["mx"] = {
             "status": "Pass" if mx_recs else "Fail",
@@ -58,7 +63,7 @@ def audit_sender_domain(domain: str) -> Dict[str, Any]:
 
     # 2. SPF Check
     try:
-        txt_answers = dns.resolver.resolve(domain, 'TXT')
+        txt_answers = resolver.resolve(domain, 'TXT')
         spf_found = False
         for r in txt_answers:
             txt_val = str(r).strip('"')
@@ -80,7 +85,7 @@ def audit_sender_domain(domain: str) -> Dict[str, Any]:
     # 3. DMARC Check
     try:
         dmarc_domain = f"_dmarc.{domain}"
-        dmarc_answers = dns.resolver.resolve(dmarc_domain, 'TXT')
+        dmarc_answers = resolver.resolve(dmarc_domain, 'TXT')
         dmarc_found = False
         for r in dmarc_answers:
             txt_val = str(r).strip('"')
