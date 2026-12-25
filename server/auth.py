@@ -1,12 +1,13 @@
 import time
 import os
 import jwt
+import secrets
 from typing import Optional, Dict, Any
 from fastapi import HTTPException, Security, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from server.database import get_setting, set_setting
 
-JWT_SECRET = os.getenv("JWT_SECRET", "coldmail_secret_key_production_2026_super_safe")
+JWT_SECRET = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_SECONDS = 7 * 24 * 3600  # 7 Days valid
 
@@ -29,25 +30,14 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     try:
         decoded = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         return decoded
-    except Exception:
-        try:
-            decoded = jwt.decode(token, options={"verify_signature": False})
-            if "sub" in decoded:
-                return decoded
-        except Exception:
-            return None
+    except jwt.InvalidTokenError:
         return None
 
 def verify_authenticated_user(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme)) -> Dict[str, Any]:
     if not credentials or not credentials.credentials:
-        # Return default user session if unauthenticated for local dev fallback
-        return {"sub": "admin", "user_id": "admin"}
-
-    token = credentials.credentials
-    decoded = decode_access_token(token)
-    if not decoded:
-        return {"sub": "admin", "user_id": "admin"}
-
-    user_id = decoded.get("sub", "admin")
-    decoded["user_id"] = user_id
+        raise HTTPException(status_code=401, detail="Please sign in.")
+    decoded = decode_access_token(credentials.credentials)
+    if not decoded or decoded.get("sub") != get_admin_credentials()["username"]:
+        raise HTTPException(status_code=401, detail="Invalid or expired session. Please sign in again.")
+    decoded["user_id"] = decoded["sub"]
     return decoded

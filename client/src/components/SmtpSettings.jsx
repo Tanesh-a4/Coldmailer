@@ -14,15 +14,50 @@ import {
   Trash2, 
   Loader2, 
   X, 
-  Layers 
+  Layers,
+  Sparkles,
+  Server
 } from 'lucide-react';
+
+export const SMTP_PRESETS = [
+  {
+    name: 'Gmail / Google Workspace',
+    host: 'smtp.gmail.com',
+    port: 587,
+    tag: 'Port 587 (App Password)'
+  },
+  {
+    name: 'Brevo (Render Free Tier Ready)',
+    host: 'smtp-relay.brevo.com',
+    port: 2525,
+    tag: 'Port 2525 (300 Free/Day)'
+  },
+  {
+    name: 'SendGrid SMTP',
+    host: 'smtp.sendgrid.net',
+    port: 2525,
+    tag: 'Port 2525 (User: apikey)'
+  },
+  {
+    name: 'Mailjet SMTP',
+    host: 'in-v3.mailjet.com',
+    port: 2525,
+    tag: 'Port 2525'
+  },
+  {
+    name: 'Outlook / Office 365',
+    host: 'smtp.office365.com',
+    port: 587,
+    tag: 'Port 587 STARTTLS'
+  }
+];
 
 export default function SmtpSettings() {
   const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
   // Primary Default SMTP Settings
-  const [emailProvider, setEmailProvider] = useState('smtp'); // 'smtp' | 'resend'
-  const [resendApiKey, setResendApiKey] = useState('');
+  const [emailProvider, setEmailProvider] = useState('smtp');
+  const [workerStatus, setWorkerStatus] = useState(null);
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState(587);
   const [smtpUser, setSmtpUser] = useState('');
@@ -69,6 +104,7 @@ export default function SmtpSettings() {
       const res = await fetch(`${API_BASE}/api/settings`);
       const data = await res.json();
 
+      setEmailProvider(data.email_provider || 'smtp');
       const host = data.smtp_host || data.SMTP_HOST;
       const port = data.smtp_port || data.SMTP_PORT;
       const user = data.smtp_user || data.SMTP_USER;
@@ -76,8 +112,6 @@ export default function SmtpSettings() {
       const fName = data.from_name || data.FROM_NAME;
       const fEmail = data.from_email || data.FROM_EMAIL;
       const url = data.app_url || data.APP_URL;
-      const rKey = data.resend_api_key || data.RESEND_API_KEY;
-      const prov = data.email_provider || data.EMAIL_PROVIDER;
 
       if (host) setSmtpHost(host);
       if (port) setSmtpPort(Number(port));
@@ -89,8 +123,6 @@ export default function SmtpSettings() {
       if (fName) setFromName(fName);
       if (fEmail) setFromEmail(fEmail);
       if (url) setAppUrl(url);
-      if (rKey) setResendApiKey(rKey);
-      if (prov) setEmailProvider(prov);
 
       const currentAdmin = localStorage.getItem('coldmail_username') || 'admin';
       setNewUsername(currentAdmin);
@@ -129,7 +161,6 @@ export default function SmtpSettings() {
         from_name: fromName,
         from_email: fromEmail,
         app_url: appUrl,
-        resend_api_key: resendApiKey,
         email_provider: emailProvider
       };
 
@@ -139,14 +170,22 @@ export default function SmtpSettings() {
         body: JSON.stringify(payload)
       });
 
-      if (!res.ok) throw new Error('Failed to save settings.');
+      if (!res.ok) { const result = await res.json(); throw new Error(result.detail || 'Failed to save settings.'); }
 
-      setStatusMsg({ type: 'success', text: 'Email engine settings updated successfully!' });
+      setStatusMsg({ type: 'success', text: 'Email provider settings saved successfully!' });
     } catch (err) {
       setStatusMsg({ type: 'error', text: err.message });
     } finally {
       setSaving(false);
     }
+  };
+
+  const checkWorker = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/worker/status`);
+      if (!res.ok) throw new Error('Worker status unavailable');
+      setWorkerStatus(await res.json());
+    } catch (err) { setStatusMsg({type: 'error', text: err.message}); }
   };
 
   const handleTestSmtp = async () => {
@@ -303,7 +342,7 @@ export default function SmtpSettings() {
     <div>
       <div className="top-header">
         <div className="page-title">
-          <h1>SMTP & Multi-Inbox Settings</h1>
+          <h1>Email Delivery Settings</h1>
           <p>Configure sender inboxes, daily volume rotation, and admin security</p>
         </div>
       </div>
@@ -437,16 +476,19 @@ export default function SmtpSettings() {
       }}>
         <ShieldCheck size={22} style={{ color: '#8B9A6E', flexShrink: 0, marginTop: '2px' }} />
         <div style={{ fontSize: '0.85rem', color: 'var(--text-main)', lineHeight: '1.5' }}>
-          <strong style={{ color: '#5C6B45', fontSize: '0.9rem' }}>Deploying on Render or Cloud Hosting?</strong>
+          <strong style={{ color: '#5C6B45', fontSize: '0.9rem' }}>Deploying on Render? Standard SMTP Compatibility Guide:</strong>
           <p style={{ margin: '4px 0 8px 0', color: 'var(--text-muted)' }}>
-            Render blocks outbound traffic on standard SMTP ports (25, 465, 587) on Free Tier instances, which triggers <code>[Errno 101] Network is unreachable</code>.
+            ColdMail connects using IPv4-first socket routing to prevent Linux/Render <code>[Errno 101] Network is unreachable</code> errors.
           </p>
           <div style={{ background: '#FFFFFF', padding: '10px 14px', borderRadius: '8px', border: '1px solid rgba(139, 154, 110, 0.2)' }}>
-            <strong>How to send emails seamlessly:</strong>
+            <strong>How to send via pure SMTP on Render:</strong>
             <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
-              <li><strong>Option 1 (Recommended):</strong> Switch Dispatch Engine to <strong>Resend REST API</strong> below. Resend gives 3,000 free emails/month, requires zero server config, and delivers over HTTPS port 443 with 100% uptime on Render.</li>
-              <li><strong>Option 2:</strong> Use an SMTP relay on <strong>Port 2525</strong> (e.g. Brevo, SendGrid, Mailjet).</li>
-              <li><strong>Option 3:</strong> Upgrade your Render web service to an Individual/Starter plan ($7/mo) to unlock outbound SMTP ports.</li>
+              <li style={{ marginBottom: '4px' }}>
+                <strong>Render Free Tier:</strong> Render blocks outbound ports 25, 465, and 587. To send via standard SMTP for free without upgrading, select an SMTP relay on <strong>Port 2525</strong> (e.g. <strong>Brevo</strong> with 300 free emails/day at <code>smtp-relay.brevo.com:2525</code>, <strong>SendGrid</strong>, or <strong>Mailjet</strong>). Port 2525 is open and reliable on Render Free Tier.
+              </li>
+              <li>
+                <strong>Render Starter / Paid Tier ($7/mo):</strong> Render unblocks all standard SMTP ports (587 & 465). Direct Gmail SMTP (<code>smtp.gmail.com:587</code> with 16-char App Password), Outlook SMTP (<code>smtp.office365.com:587</code>), and private servers work directly.
+              </li>
             </ul>
           </div>
         </div>
@@ -455,110 +497,113 @@ export default function SmtpSettings() {
       <div className="smtp-main-grid">
         {/* Primary Default Engine Form */}
         <div className="glass-card">
-          <h2 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '8px' }}>Primary Outreach Engine & Credentials</h2>
+          <h2 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '8px' }}>Primary SMTP Outreach Engine & Credentials</h2>
           <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '20px' }}>
-            Configure your delivery engine for campaigns and verification testing.
+            Configure your standard SMTP credentials for campaign dispatch and verification testing.
           </p>
 
           <form onSubmit={handleSave}>
-            {/* Engine Selection Toggle */}
-            <div className="form-group" style={{ marginBottom: '20px', padding: '12px', background: 'rgba(139, 154, 110, 0.08)', borderRadius: '8px', border: '1px solid rgba(139, 154, 110, 0.2)' }}>
-              <label className="form-label" style={{ fontWeight: 700, marginBottom: '8px', display: 'block' }}>
-                Delivery Engine / Protocol
+            <div className="form-group">
+              <label className="form-label">Email delivery provider</label>
+              <select className="form-select" value={emailProvider} onChange={e => setEmailProvider(e.target.value)}>
+                <option value="smtp">SMTP</option>
+                <option value="google_apps_script">Google Apps Script (scheduled worker)</option>
+              </select>
+            </div>
+            {emailProvider === 'google_apps_script' && <div className="form-group">
+              <p>Set the worker secret on Render and in your private Apps Script project. SMTP credentials are not required. Use the Gmail account that owns the Apps Script trigger.</p>
+              <button type="button" className="btn btn-secondary" onClick={checkWorker}>Check worker connection</button>
+              {workerStatus && <p>{workerStatus.configured ? 'Server configured' : 'Server configuration missing'} - {workerStatus.enabled ? 'Provider enabled' : 'Save provider first'} - Last poll: {workerStatus.last_seen || 'Not connected yet'}</p>}
+            </div>}
+            <fieldset disabled={emailProvider !== 'smtp'} style={{ display: emailProvider === 'smtp' ? 'block' : 'none', border: 0, padding: 0, margin: 0 }}>
+            {/* Quick SMTP Presets */}
+            <div style={{ marginBottom: '20px', padding: '14px', background: 'rgba(139, 154, 110, 0.08)', borderRadius: '8px', border: '1px solid rgba(139, 154, 110, 0.2)' }}>
+              <label className="form-label" style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px', color: '#5C6B45' }}>
+                <Sparkles size={15} /> 1-Click SMTP Provider Presets
               </label>
-              <div style={{ display: 'flex', gap: '20px', flexWrap: 'wrap' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600 }}>
-                  <input 
-                    type="radio" 
-                    name="email_provider" 
-                    value="smtp" 
-                    checked={emailProvider === 'smtp'} 
-                    onChange={() => setEmailProvider('smtp')} 
-                  />
-                  Standard SMTP (Gmail, Outlook, Custom)
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600, color: '#5C6B45' }}>
-                  <input 
-                    type="radio" 
-                    name="email_provider" 
-                    value="resend" 
-                    checked={emailProvider === 'resend'} 
-                    onChange={() => setEmailProvider('resend')} 
-                  />
-                  Resend REST API (HTTPS Port 443 — Recommended for Render)
-                </label>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {SMTP_PRESETS.map((p, idx) => {
+                  const isSelected = smtpHost === p.host && smtpPort === p.port;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => { setSmtpHost(p.host); setSmtpPort(p.port); }}
+                      style={{
+                        fontSize: '0.78rem',
+                        padding: '6px 12px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: isSelected ? '#5C6B45' : '#FFFFFF',
+                        color: isSelected ? '#FFFFFF' : 'var(--text-main)',
+                        border: isSelected ? '1.5px solid #5C6B45' : '1px solid #D9C8A9',
+                        fontWeight: isSelected ? 700 : 500,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      <Server size={12} />
+                      <span>{p.name}</span>
+                      <span style={{ opacity: 0.8, fontSize: '0.7rem' }}>({p.port})</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            {emailProvider === 'resend' ? (
-              <div className="form-group" style={{ marginBottom: '18px' }}>
-                <label className="form-label">Resend API Key (starts with re_)</label>
+            <div className="smtp-host-port-grid">
+              <div className="form-group">
+                <label className="form-label">SMTP Host Server *</label>
+                <input 
+                  type="text" 
+                  className="form-input" 
+                  value={smtpHost} 
+                  onChange={e => setSmtpHost(e.target.value)} 
+                  placeholder="smtp.gmail.com or smtp-relay.brevo.com" 
+                  required 
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">SMTP Port *</label>
+                <select className="form-select" value={smtpPort} onChange={e => setSmtpPort(Number(e.target.value))}>
+                  <option value={587}>587 (STARTTLS — Gmail, Outlook)</option>
+                  <option value={2525}>2525 (Alternative TLS — Unblocked on Render Free Tier)</option>
+                  <option value={465}>465 (Direct SSL)</option>
+                  <option value={25}>25 (Standard Insecure)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="smtp-user-pass-grid">
+              <div className="form-group">
+                <label className="form-label">SMTP Username / Email *</label>
+                <input 
+                  type="text" 
+                  className="form-input" 
+                  value={smtpUser} 
+                  onChange={e => setSmtpUser(e.target.value)} 
+                  placeholder="your.email@gmail.com (or 'apikey' for SendGrid)" 
+                  required 
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">SMTP Password / App Password *</label>
                 <input 
                   type="password" 
                   className="form-input" 
-                  value={resendApiKey} 
-                  onChange={e => setResendApiKey(e.target.value)} 
-                  placeholder="re_123456789abcdef..." 
-                  required={emailProvider === 'resend'} 
+                  value={smtpPass} 
+                  onChange={e => setSmtpPass(e.target.value)} 
+                  placeholder="16-character App Password (spaces auto-trimmed)" 
+                  required 
                 />
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
-                  Get your free API key at <a href="https://resend.com" target="_blank" rel="noreferrer" style={{ color: '#8B9A6E', textDecoration: 'underline', fontWeight: 600 }}>resend.com</a> (Free plan includes 3,000 emails/month with instant delivery).
-                </span>
               </div>
-            ) : (
-              <>
-                <div className="smtp-host-port-grid">
-                  <div className="form-group">
-                    <label className="form-label">SMTP Host Server</label>
-                    <input 
-                      type="text" 
-                      className="form-input" 
-                      value={smtpHost} 
-                      onChange={e => setSmtpHost(e.target.value)} 
-                      placeholder="smtp.gmail.com" 
-                      required={emailProvider === 'smtp'}
-                    />
-                  </div>
+            </div>
 
-                  <div className="form-group">
-                    <label className="form-label">Port</label>
-                    <select className="form-select" value={smtpPort} onChange={e => setSmtpPort(Number(e.target.value))}>
-                      <option value={587}>587 (TLS / STARTTLS)</option>
-                      <option value={465}>465 (SSL)</option>
-                      <option value={2525}>2525 (Alternative TLS — Best for Render/Cloud)</option>
-                      <option value={25}>25 (Insecure)</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="smtp-user-pass-grid">
-                  <div className="form-group">
-                    <label className="form-label">SMTP Username / Email</label>
-                    <input 
-                      type="email" 
-                      className="form-input" 
-                      value={smtpUser} 
-                      onChange={e => setSmtpUser(e.target.value)} 
-                      placeholder="your.email@gmail.com" 
-                      required={emailProvider === 'smtp'}
-                    />
-                  </div>
-
-                  <div className="form-group">
-                    <label className="form-label">SMTP App Password</label>
-                    <input 
-                      type="password" 
-                      className="form-input" 
-                      value={smtpPass} 
-                      onChange={e => setSmtpPass(e.target.value)} 
-                      placeholder="16-character App Password" 
-                      required={emailProvider === 'smtp'}
-                    />
-                  </div>
-                </div>
-              </>
-            )}
-
+            </fieldset>
             <div className="smtp-user-pass-grid">
               <div className="form-group">
                 <label className="form-label">Sender Display Name</label>
@@ -609,7 +654,7 @@ export default function SmtpSettings() {
           <div className="glass-card">
             <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '8px' }}>Test Connection</h3>
             <p style={{ fontSize: '0.8rem', color: '#94a3b8', marginBottom: '16px' }}>
-              Send an instant test email to verify authentication.
+              {emailProvider === 'smtp' ? 'Send an instant test email to verify authentication.' : 'Use a one-recipient test campaign or run testEmail in Apps Script.'}
             </p>
 
             <div className="form-group">
@@ -627,7 +672,7 @@ export default function SmtpSettings() {
               type="button" 
               className="btn btn-secondary" 
               onClick={handleTestSmtp} 
-              disabled={testing} 
+              disabled={testing || emailProvider !== 'smtp'} 
               style={{ width: '100%' }}
             >
               {testing ? <RefreshCw size={16} className="spin" /> : <Send size={16} />} 
@@ -695,6 +740,33 @@ export default function SmtpSettings() {
             </div>
 
             <form onSubmit={handleAddAccount} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div style={{ gridColumn: 'span 2', background: 'rgba(139, 154, 110, 0.08)', padding: '10px', borderRadius: '6px', border: '1px solid rgba(139, 154, 110, 0.2)' }}>
+                <label className="form-label" style={{ fontSize: '0.72rem', fontWeight: 700, marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '4px', color: '#5C6B45' }}>
+                  <Sparkles size={13} /> 1-Click Provider Preset
+                </label>
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  {SMTP_PRESETS.map((p, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => { setNewHost(p.host); setNewPort(p.port); }}
+                      style={{
+                        fontSize: '0.72rem',
+                        padding: '4px 8px',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                        background: newHost === p.host && newPort === p.port ? '#5C6B45' : '#FFFFFF',
+                        color: newHost === p.host && newPort === p.port ? '#FFFFFF' : 'var(--text-main)',
+                        border: '1px solid #D9C8A9',
+                        fontWeight: newHost === p.host && newPort === p.port ? 700 : 500
+                      }}
+                    >
+                      {p.name.split(' ')[0]} ({p.port})
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div style={{ gridColumn: 'span 2' }}>
                 <label className="form-label" style={{ fontSize: '0.75rem' }}>Sender Email / Username *</label>
                 <input 

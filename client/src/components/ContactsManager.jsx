@@ -16,7 +16,11 @@ import {
   ChevronRight,
   AlertCircle,
   FileText,
-  Edit3
+  Edit3,
+  Layers,
+  FolderPlus,
+  Bookmark,
+  Users
 } from 'lucide-react';
 
 export default function ContactsManager() {
@@ -27,6 +31,22 @@ export default function ContactsManager() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [uploading, setUploading] = useState(false);
+
+  // Tab View Mode: 'all' | 'lists'
+  const [activeTab, setActiveTab] = useState('all');
+
+  // Contact Lists / Audience Segments State
+  const [contactLists, setContactLists] = useState([]);
+  const [selectedListFilter, setSelectedListFilter] = useState('');
+  const [activeListDetail, setActiveListDetail] = useState(null);
+  const [showCreateListModal, setShowCreateListModal] = useState(false);
+  const [newListName, setNewListName] = useState('');
+  const [newListDesc, setNewListDesc] = useState('');
+  const [isCreatingList, setIsCreatingList] = useState(false);
+  const [uploadTargetListId, setUploadTargetListId] = useState('');
+  const [showAddToListModal, setShowAddToListModal] = useState(false);
+  const [targetListForBulkAdd, setTargetListForBulkAdd] = useState('');
+  const [isAddingToList, setIsAddingToList] = useState(false);
 
   // Pagination state for handling large contact volumes smoothly
   const [currentPage, setCurrentPage] = useState(1);
@@ -73,6 +93,7 @@ export default function ContactsManager() {
 
   useEffect(() => {
     fetchContacts();
+    fetchContactLists();
   }, []);
 
   const fetchContacts = async () => {
@@ -90,23 +111,146 @@ export default function ContactsManager() {
     }
   };
 
-  const handleFileUpload = async (e) => {
+  const fetchContactLists = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/contact-lists`);
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setContactLists(data);
+      }
+    } catch (err) {
+      console.error('Error fetching contact lists:', err);
+    }
+  };
+
+  const handleCreateList = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!newListName.trim()) return;
+    setIsCreatingList(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/contact-lists`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newListName.trim(), description: newListDesc.trim() })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast('success', `Contact List "${newListName}" created!`);
+        setNewListName('');
+        setNewListDesc('');
+        setShowCreateListModal(false);
+        fetchContactLists();
+      } else {
+        showToast('error', data.detail || 'Failed to create list.');
+      }
+    } catch (err) {
+      showToast('error', 'Network error creating list.');
+    } finally {
+      setIsCreatingList(false);
+    }
+  };
+
+  const handleDeleteList = async (listId, listName) => {
+    if (!window.confirm(`Are you sure you want to delete "${listName}"?`)) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/contact-lists/${listId}`, { method: 'DELETE' });
+      if (res.ok) {
+        showToast('success', `List "${listName}" deleted.`);
+        if (selectedListFilter === String(listId)) {
+          handleClearListFilter();
+        }
+        fetchContactLists();
+      }
+    } catch (err) {
+      showToast('error', 'Failed to delete list.');
+    }
+  };
+
+  const handleAddSelectedToList = async () => {
+    if (!targetListForBulkAdd || selectedIds.length === 0) return;
+    setIsAddingToList(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/contact-lists/${targetListForBulkAdd}/contacts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contact_ids: selectedIds })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const listObj = contactLists.find(l => String(l.id) === String(targetListForBulkAdd));
+        showToast('success', `Added ${selectedIds.length} contact(s) to "${listObj?.name || 'List'}".`);
+        setShowAddToListModal(false);
+        setTargetListForBulkAdd('');
+        setSelectedIds([]);
+        fetchContactLists();
+      } else {
+        showToast('error', data.detail || 'Failed to add contacts to list.');
+      }
+    } catch (err) {
+      showToast('error', 'Network error adding contacts to list.');
+    } finally {
+      setIsAddingToList(false);
+    }
+  };
+
+  const handleSelectListForViewing = async (list) => {
+    setSelectedListFilter(String(list.id));
+    setActiveTab('all');
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/contact-lists/${list.id}`);
+      const data = await res.json();
+      if (data.contacts) {
+        setContacts(data.contacts);
+        setActiveListDetail(data.list);
+      }
+    } catch (err) {
+      console.error('Error fetching list contacts:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleClearListFilter = () => {
+    setSelectedListFilter('');
+    setActiveListDetail(null);
+    fetchContacts();
+  };
+
+  const handleFileUpload = async (e, directListId = null) => {
     const file = e.target.files[0];
     if (!file) return;
 
     setUploading(true);
+    const targetId = directListId || uploadTargetListId;
     const formData = new FormData();
     formData.append('file', file);
+    if (targetId) {
+      formData.append('list_id', targetId);
+    }
 
     try {
-      const res = await fetch(`${API_BASE}/api/contacts/upload-csv`, {
+      const endpoint = targetId 
+        ? `${API_BASE}/api/contact-lists/${targetId}/upload-csv`
+        : `${API_BASE}/api/contacts/upload-csv`;
+
+      const res = await fetch(endpoint, {
         method: 'POST',
         body: formData
       });
       const data = await res.json();
       if (res.ok) {
-        showToast('success', `CSV Ingested! Imported ${data.imported} contacts. Skipped ${data.skipped}.`);
-        fetchContacts();
+        const targetList = contactLists.find(l => String(l.id) === String(targetId));
+        const successMsg = targetList 
+          ? `CSV Ingested! Added ${data.imported} contacts directly into "${targetList.name}".`
+          : `CSV Ingested! Imported ${data.imported} contacts. Skipped ${data.skipped}.`;
+        showToast('success', successMsg);
+        if (selectedListFilter && targetId && String(selectedListFilter) === String(targetId)) {
+          handleSelectListForViewing(targetList);
+        } else {
+          fetchContacts();
+        }
+        fetchContactLists();
       } else {
         showToast('error', 'CSV Upload error: ' + (data.detail || 'Upload failed'));
       }
@@ -361,7 +505,7 @@ export default function ContactsManager() {
       <div className="top-header">
         <div className="page-title">
           <h1>Contacts & Recipient Directory</h1>
-          <p>Search, add, edit, verify MX DNS records, and manage your cold email recipient base</p>
+          <p>Organize contacts, segment into targeted lists, and manage cold email audiences</p>
         </div>
       </div>
 
@@ -379,14 +523,215 @@ export default function ContactsManager() {
         </div>
       )}
 
+      {/* Directory & Lists Mode Switcher */}
+      <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          onClick={() => { setActiveTab('all'); if (selectedListFilter) handleClearListFilter(); }}
+          style={{
+            background: activeTab === 'all' && !selectedListFilter ? 'rgba(139, 154, 110, 0.22)' : 'rgba(255,255,255,0.03)',
+            border: activeTab === 'all' && !selectedListFilter ? '1px solid #8B9A6E' : '1px solid var(--border-color)',
+            color: activeTab === 'all' && !selectedListFilter ? '#8B9A6E' : 'var(--text-muted)',
+            padding: '8px 18px',
+            borderRadius: '8px',
+            fontWeight: 600,
+            fontSize: '0.88rem',
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          <Users size={16} /> All Contacts ({contacts.length})
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('lists')}
+          style={{
+            background: activeTab === 'lists' ? 'rgba(139, 154, 110, 0.22)' : 'rgba(255,255,255,0.03)',
+            border: activeTab === 'lists' ? '1px solid #8B9A6E' : '1px solid var(--border-color)',
+            color: activeTab === 'lists' ? '#8B9A6E' : 'var(--text-muted)',
+            padding: '8px 18px',
+            borderRadius: '8px',
+            fontWeight: 600,
+            fontSize: '0.88rem',
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          <Layers size={16} /> Contact Lists / Audiences ({contactLists.length})
+        </button>
+
+        <div style={{ marginLeft: 'auto' }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ padding: '8px 16px', fontSize: '0.85rem' }}
+            onClick={() => setShowCreateListModal(true)}
+          >
+            <FolderPlus size={15} /> + New Contact List
+          </button>
+        </div>
+      </div>
+
+      {/* Active List Filter Banner */}
+      {selectedListFilter && (
+        <div style={{ 
+          display: 'flex', 
+          alignItems: 'center', 
+          justifyContent: 'space-between', 
+          background: 'rgba(139, 154, 110, 0.12)', 
+          border: '1px solid #8B9A6E', 
+          borderRadius: '8px', 
+          padding: '12px 18px', 
+          marginBottom: '20px' 
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <Bookmark size={20} style={{ color: '#8B9A6E' }} />
+            <div>
+              <div style={{ fontSize: '0.9rem', fontWeight: 700, color: '#8B9A6E' }}>
+                Filtered by List: {activeListDetail?.name || 'Selected List'}
+              </div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Showing {contacts.length} recipients in this targeted segment
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleClearListFilter}
+            className="btn btn-secondary"
+            style={{ padding: '6px 14px', fontSize: '0.8rem' }}
+          >
+            Clear Filter (Show All Contacts)
+          </button>
+        </div>
+      )}
+
+      {/* Contact Lists Grid (When 'lists' tab is active) */}
+      {activeTab === 'lists' && (
+        <div style={{ marginBottom: '24px' }}>
+          {contactLists.length === 0 ? (
+            <div className="glass-card" style={{ textAlign: 'center', padding: '48px 20px' }}>
+              <Layers size={44} style={{ color: '#8B9A6E', margin: '0 auto 12px' }} />
+              <h3 style={{ fontSize: '1.15rem', fontWeight: 700, marginBottom: '6px' }}>No Contact Lists Yet</h3>
+              <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '18px', maxWidth: '480px', margin: '0 auto 18px' }}>
+                Group your recipients into specific lists (e.g., "HR Leaders", "Tech Founders") to launch tailored sequence campaigns in one click.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setShowCreateListModal(true)}
+              >
+                <FolderPlus size={16} /> Create Your First Contact List
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '16px' }}>
+              {contactLists.map(list => (
+                <div key={list.id} className="glass-card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px' }}>
+                      <h4 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-main)' }}>{list.name}</h4>
+                      <span style={{ 
+                        background: 'rgba(139, 154, 110, 0.25)', 
+                        color: '#8B9A6E', 
+                        fontWeight: 700, 
+                        fontSize: '0.78rem', 
+                        padding: '3px 10px', 
+                        borderRadius: '12px' 
+                      }}>
+                        {list.contact_count || 0} Contacts
+                      </span>
+                    </div>
+                    {list.description ? (
+                      <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginBottom: '12px', lineHeight: '1.4' }}>
+                        {list.description}
+                      </p>
+                    ) : (
+                      <p style={{ fontSize: '0.8rem', color: 'var(--text-dim)', fontStyle: 'italic', marginBottom: '12px' }}>
+                        No description provided
+                      </p>
+                    )}
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginBottom: '16px' }}>
+                      Created: {list.created_at ? new Date(list.created_at).toLocaleDateString() : 'Recent'}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '8px', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '14px', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ padding: '6px 14px', fontSize: '0.82rem', flex: 1 }}
+                      onClick={() => handleSelectListForViewing(list)}
+                    >
+                      <Users size={14} /> View Leads
+                    </button>
+
+                    <label className="btn btn-secondary" style={{ padding: '6px 12px', fontSize: '0.82rem', cursor: 'pointer', margin: 0 }} title="Upload CSV directly to this list">
+                      <input 
+                        type="file" 
+                        accept=".csv" 
+                        onChange={(e) => handleFileUpload(e, list.id)} 
+                        style={{ display: 'none' }} 
+                        disabled={uploading}
+                      />
+                      <UploadCloud size={14} /> Ingest CSV
+                    </label>
+
+                    <button
+                      type="button"
+                      style={{ background: 'none', border: 'none', color: '#FC8181', cursor: 'pointer', padding: '6px 8px' }}
+                      onClick={() => handleDeleteList(list.id, list.name)}
+                      title="Delete List"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Top Grid: CSV Import & Add Single Lead */}
       <div className="contacts-top-grid">
         {/* CSV Dropzone */}
         <div className="glass-card">
-          <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '8px' }}>Import CSV List</h3>
-          <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+            <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Import CSV List</h3>
+            {contactLists.length > 0 && (
+              <span style={{ fontSize: '0.72rem', color: '#8B9A6E', fontWeight: 600 }}>
+                {contactLists.length} Lists Available
+              </span>
+            )}
+          </div>
+          <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '12px' }}>
             Supports CSV files with columns: First Name, Last Name, Email, Company, Title, Phone, Stage, LinkedIn.
           </p>
+
+          <div style={{ marginBottom: '12px' }}>
+            <label style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-muted)', display: 'block', marginBottom: '4px' }}>
+              Import Destination List:
+            </label>
+            <select 
+              className="form-select"
+              value={uploadTargetListId}
+              onChange={e => setUploadTargetListId(e.target.value)}
+              style={{ fontSize: '0.82rem', padding: '6px 12px' }}
+            >
+              <option value="">All Contacts (General Directory)</option>
+              {contactLists.map(l => (
+                <option key={l.id} value={l.id}>List: {l.name} ({l.contact_count || 0} leads)</option>
+              ))}
+            </select>
+          </div>
 
           <label className="dropzone">
             <input type="file" accept=".csv" onChange={handleFileUpload} style={{ display: 'none' }} disabled={uploading} />
@@ -558,7 +903,7 @@ export default function ContactsManager() {
               <FileText size={15} /> Export CSV
             </button>
 
-            {/* Filter Dropdown */}
+            {/* Status Filter Dropdown */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <Filter size={16} style={{ color: '#64748b' }} />
               <select 
@@ -574,6 +919,32 @@ export default function ContactsManager() {
                 <option value="unsubscribed">Unsubscribed</option>
               </select>
             </div>
+
+            {/* List Filter Dropdown */}
+            {contactLists.length > 0 && (     
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Layers size={16} style={{ color: '#8B9A6E' }} />
+                <select 
+                  className="form-select" 
+                  style={{ width: 'auto', padding: '8px 14px', fontSize: '0.85rem', borderColor: selectedListFilter ? '#8B9A6E' : undefined }}
+                  value={selectedListFilter}
+                  onChange={e => {
+                    const val = e.target.value;
+                    if (!val) {
+                      handleClearListFilter();
+                    } else {
+                      const found = contactLists.find(l => String(l.id) === val);
+                      if (found) handleSelectListForViewing(found);
+                    }     
+                  }}
+                >
+                  <option value="">All Contact Lists</option>
+                  {contactLists.map(l => (
+                    <option key={l.id} value={l.id}>{l.name} ({l.contact_count || 0})</option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Search Input */}
             <div style={{ position: 'relative', flex: '1 1 220px', minWidth: '160px' }}>
@@ -630,7 +1001,16 @@ export default function ContactsManager() {
                 Clear selection
               </button>
             </div>
-            <div>
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+              <button 
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '8px 16px', fontSize: '0.85rem', borderColor: '#8B9A6E', color: '#8B9A6E' }}
+                onClick={() => setShowAddToListModal(true)}
+              >
+                <FolderPlus size={15} /> Add to List ({selectedIds.length})
+              </button>
+
               <button 
                 className="btn btn-danger"
                 style={{ padding: '8px 16px', fontSize: '0.85rem' }}
@@ -1077,6 +1457,175 @@ export default function ContactsManager() {
                 {isDeleting ? 'Deleting Selected...' : `Yes, Delete (${selectedIds.length})`}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Create Contact List */}
+      {showCreateListModal && (
+        <div className="modal-backdrop" onClick={() => !isCreatingList && setShowCreateListModal(false)}>
+          <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{ 
+                  width: '36px', 
+                  height: '36px', 
+                  borderRadius: '8px', 
+                  background: 'rgba(139, 154, 110, 0.2)', 
+                  color: '#8B9A6E',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}>
+                  <FolderPlus size={20} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>New Contact List</h3>
+                  <p style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Create a targeted audience segment</p>
+                </div>
+              </div>
+              <button 
+                onClick={() => setShowCreateListModal(false)}
+                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateList} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div>
+                <label className="form-label" style={{ fontSize: '0.78rem' }}>List Name *</label>
+                <input 
+                  type="text" 
+                  className="form-input" 
+                  placeholder="e.g. HR Leaders Q1, Tech Founders 500" 
+                  value={newListName}
+                  onChange={e => setNewListName(e.target.value)}
+                  required 
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <label className="form-label" style={{ fontSize: '0.78rem' }}>Description (Optional)</label>
+                <textarea 
+                  className="form-textarea" 
+                  placeholder="e.g. Verified directors of HR from Apollo CSV export" 
+                  rows={3}
+                  value={newListDesc}
+                  onChange={e => setNewListDesc(e.target.value)}
+                  style={{ minHeight: '80px', fontSize: '0.85rem' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px' }}>
+                <button 
+                  type="button" 
+                  className="btn btn-secondary" 
+                  onClick={() => setShowCreateListModal(false)}
+                  disabled={isCreatingList}
+                >
+                  Cancel
+                </button>
+                <button 
+                  type="submit" 
+                  className="btn btn-primary" 
+                  disabled={isCreatingList || !newListName.trim()}
+                >
+                  {isCreatingList ? <Loader2 size={16} className="spin" /> : <Plus size={16} />}
+                  {isCreatingList ? 'Creating...' : 'Create List'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Add Selected Contacts to List */}
+      {showAddToListModal && (
+        <div className="modal-backdrop" onClick={() => !isAddingToList && setShowAddToListModal(false)}>
+          <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: '460px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{ 
+                  width: '36px', 
+                  height: '36px', 
+                  borderRadius: '8px', 
+                  background: 'rgba(139, 154, 110, 0.2)', 
+                  color: '#8B9A6E',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}>
+                  <Layers size={20} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Add to Contact List</h3>
+                  <p style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Assign {selectedIds.length} lead(s) to an audience</p>
+                </div>
+              </div>
+              <button 
+                onClick={() => setShowAddToListModal(false)}
+                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {contactLists.length === 0 ? (
+              <div>
+                <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
+                  You don't have any contact lists created yet. Create one now to assign these leads!
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: '100%' }}
+                  onClick={() => { setShowAddToListModal(false); setShowCreateListModal(true); }}
+                >
+                  <FolderPlus size={16} /> + Create New Contact List
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div>
+                  <label className="form-label" style={{ fontSize: '0.78rem' }}>Choose Destination List *</label>
+                  <select
+                    className="form-select"
+                    value={targetListForBulkAdd}
+                    onChange={e => setTargetListForBulkAdd(e.target.value)}
+                    style={{ fontSize: '0.88rem', padding: '10px 14px' }}
+                  >
+                    <option value="">-- Select Contact List --</option>
+                    {contactLists.map(l => (
+                      <option key={l.id} value={l.id}>
+                        {l.name} ({l.contact_count || 0} contacts currently)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
+                  <button 
+                    type="button" 
+                    className="btn btn-secondary" 
+                    onClick={() => setShowAddToListModal(false)}
+                    disabled={isAddingToList}
+                  >
+                    Cancel
+                  </button>
+                  <button 
+                    type="button" 
+                    className="btn btn-primary" 
+                    disabled={isAddingToList || !targetListForBulkAdd}
+                    onClick={handleAddSelectedToList}
+                  >
+                    {isAddingToList ? <Loader2 size={16} className="spin" /> : <Plus size={16} />}
+                    {isAddingToList ? 'Adding...' : `Add ${selectedIds.length} Lead(s)`}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -97,6 +97,7 @@ export default function CampaignsView({ onEditCampaign }) {
                 if (c.status === 'paused') badgeClass = 'badge-amber';
                 if (c.status === 'stopped') badgeClass = 'badge-rose';
                 if (c.status === 'completed') badgeClass = 'badge-blue';
+                if (c.status === 'draft') badgeClass = 'badge-neutral';
 
                 return (
                   <div key={c.id} style={{ 
@@ -144,7 +145,7 @@ export default function CampaignsView({ onEditCampaign }) {
                         </>
                       ) : (
                         <button onClick={() => handleResume(c.id)} className="btn btn-success" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
-                          <Play size={14} /> {c.status === 'paused' ? 'Resume' : c.status === 'stopped' ? 'Resume Sequence' : 'Start Sending'}
+                          <Play size={14} /> {c.status === 'paused' ? 'Resume' : c.status === 'stopped' ? 'Resume Sequence' : c.status === 'draft' ? 'Launch' : 'Start Sending'}
                         </button>
                       )}
 
@@ -208,8 +209,8 @@ export default function CampaignsView({ onEditCampaign }) {
                       <td style={{ fontSize: '0.75rem' }}>
                         {rec.send_status === 'sent' ? (
                           <span style={{ color: '#4EBA9B' }}>Sent {rec.sent_at?.slice(0, 19).replace('T', ' ')}</span>
-                        ) : rec.send_status === 'failed' ? (
-                          <span style={{ color: '#FC8181' }}>{rec.error_message || 'Failed'}</span>
+                        ) : ['failed', 'uncertain', 'skipped'].includes(rec.send_status) ? (
+                          <span style={{ color: '#FC8181' }}>{rec.error_message || rec.send_status}</span>
                         ) : (
                           <span style={{ color: '#F6AD55' }}>⏰ Sched: {rec.scheduled_time ? rec.scheduled_time.slice(0, 19).replace('T', ' ') : 'Queued'}</span>
                         )}

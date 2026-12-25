@@ -127,12 +127,66 @@ npm run dev
 
 ## 🌐 Deploying to Production (Render & Vercel)
 
+### 🚀 Standard SMTP on Render (How It Works):
+Render's network environment has two distinct tier rules for outbound SMTP:
+
+1. **Render Free Tier (Port 2525 Relay — 100% Free):**
+   - Render's platform firewall blocks outbound connections on ports `25`, `465`, and `587` on Free tier web services.
+   - However, standard SMTP on **Port 2525 is UNBLOCKED** and fully functional!
+   - To send via pure SMTP on Render Free Tier without upgrading:
+     - **Host**: `smtp-relay.brevo.com` (Brevo provides 300 free emails/day via standard SMTP)
+     - **Port**: `2525`
+     - **Username & Password**: Your Brevo SMTP login credentials (or SendGrid `smtp.sendgrid.net:2525`, Mailjet `in-v3.mailjet.com:2525`).
+   - No REST APIs or third-party wrappers needed; it uses native Python `smtplib` over port 2525.
+
+2. **Render Starter / Paid Tier ($7/mo — Direct Gmail & Outlook):**
+   - Upgrading your Render Web Service to a paid instance (Starter $7/mo) unblocks outbound ports `587` and `465`.
+   - You can connect directly to:
+     - **Gmail / Google Workspace**: `smtp.gmail.com`, Port `587` (STARTTLS) with a 16-character Google App Password.
+     - **Outlook / Office 365**: `smtp.office365.com`, Port `587` (STARTTLS).
+
+3. **Built-in IPv4 Connection Protection:**
+   - Linux cloud containers often have broken IPv6 routes that trigger `[Errno 101] Network is unreachable`. ColdMail strictly prioritizes IPv4 socket routing to guarantee immediate and reliable connections.
+
 ### Deploy Backend to Render:
 1. Connect your GitHub repository to [Render.com](https://render.com).
 2. Render will automatically detect `render.yaml`.
-3. Add `SMTP_USER`, `SMTP_PASS`, `FROM_NAME`, `FROM_EMAIL`, and `DATABASE_URL` (PostgreSQL) in Render environment settings.
+3. Configure the Environment Variables in the Render Dashboard:
+   - `SMTP_HOST`: e.g. `smtp-relay.brevo.com` (for port 2525 on Free tier) or `smtp.gmail.com` (on Paid tier)
+   - `SMTP_PORT`: `2525` (Free tier) or `587` (Paid tier)
+   - `SMTP_USER`: Your SMTP sender email / login
+   - `SMTP_PASS`: Your SMTP password or App Password
+   - `FROM_NAME`: Your Name or Brand
+   - `FROM_EMAIL`: Authorized sender email
+   - `APP_URL`: `https://your-backend.onrender.com`
+   - `DATABASE_URL`: Optional PostgreSQL database connection string
 
 ### Deploy Frontend to Vercel:
 1. Import the `client/` directory into [Vercel.com](https://vercel.com).
 2. Set Environment Variable: `VITE_API_URL=https://your-backend.onrender.com`.
-3. Vercel will build the frontend using `client/vercel.json`.
+3. Vercel will build the frontend automatically using `client/vercel.json`.
+*(Alternatively, if deploying as a unified single service on Render, build the frontend into `client/dist` and FastAPI will automatically serve the static files).*
+
+
+## Google Apps Script delivery (free personal Gmail account)
+
+This is an alternative to SMTP. It sends one due recipient per trigger run, checks Google's remaining quota, respects scheduled times and pauses on ambiguous sends. It does not guarantee inbox placement or exact trigger timing. Use only appropriate recipients and comply with Gmail policies.
+
+### Render setup
+1. Stop/pause existing campaigns before redeploying and keep `EMAIL_PROVIDER=smtp` until the worker is tested. Set a persistent PostgreSQL `DATABASE_URL` (free-tier limits apply). Existing local-only attachment paths must be re-uploaded. New uploads are stored in the database (5 MB maximum).
+2. In Render Environment, generate two **different** values using `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Set `WORKER_SECRET` and `JWT_SECRET`. Set a strong `ADMIN_PASSWORD` (if you previously changed the password in the dashboard, the database value takes precedence). Never put these variables in Vercel or commit them. Set `APP_URL` to the public Render backend URL. Optional: `WORKER_USER_ID` to your dashboard username (otherwise it uses the current admin username).
+3. Redeploy backend and frontend. Sign in again using the built-in admin login; old unsigned or invalid tokens no longer work. If Vercel has `VITE_CLERK_PUBLISHABLE_KEY`, remove it for this single-admin setup (Clerk JWT verification is not implemented). In Email Delivery Settings, choose Google Apps Script, specify your sender display name, Gmail address, and Render URL, and save. Existing active campaigns are paused on provider change. The SMTP account pool is not used in Apps Script mode.
+
+### Google Apps Script
+1. Visit https://script.google.com and open your private ColdMail Engine project from the Gmail account that should send. Paste the contents of `google-apps-script.gs` into `Code.gs` (you may retain the earlier manual `testEmail` function separately).
+2. Project Settings > Script Properties: add `BACKEND_URL` with the Render backend HTTPS URL (not Vercel) and `WORKER_SECRET` with the identical server secret. Save. Do not share the project or deploy it as a public web app.
+3. With no active campaigns, run `processEmailQueue` manually and grant permissions. In ColdMail Email Delivery Settings select Check worker connection; Last poll should update.
+4. Create a campaign to your own email and start it. Run `processEmailQueue` manually; verify your inbox and the sent status. Then add one time-driven trigger for `processEmailQueue`, Minutes timer, Every 5 minutes. Do not create duplicate triggers.
+5. In Google Apps Script Executions, diagnose failures. `uncertain` means the sender did not confirm outcome: check Gmail Sent before deciding what to do. No automatic resend of uncertain deliveries. A pending result is safely retried without repeating the send. A paused campaign can be resumed after review.
+
+Limitations: one due email per trigger, consumer quota at most 100 recipients/day, trigger timing is approximate, Render cold starts can delay the poll, database storage quotas apply, MailApp cannot set arbitrary MIME unsubscribe headers (the message includes a footer link), and follow-up sequence execution is not implemented in this worker. No real mail is sent by the local tests.
+
+### Troubleshooting Render: No open ports detected
+- Use the repository root (leave Root Directory empty), build command `pip install -r server/requirements.txt`, start command `uvicorn server.main:app --host 0.0.0.0 --port $PORT`. If Root Directory is `server`, use `pip install -r requirements.txt` and `uvicorn main:app --host 0.0.0.0 --port $PORT` instead.
+- Check the `[STARTUP] Initializing PostgreSQL database` log. If this is followed by a database connection error, verify your active PostgreSQL instance, external connection URL, database credentials and SSL configuration. Do not remove `DATABASE_URL` from an existing deployed app to troubleshoot because SQLite on Render Free is ephemeral.
+- The backend now bounds PostgreSQL connection attempts and startup migration locks and reports whether database initialization succeeded. `GET /api/health` should return status `ok` only after startup completes.

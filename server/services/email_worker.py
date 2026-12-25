@@ -1,159 +1,134 @@
 import asyncio
 import smtplib
+import ssl
 import random
 import time
 import os
 import socket
 import json
 import base64
-import urllib.request
-import urllib.error
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from typing import Dict, Any, Optional
 
 from server.database import get_db, get_setting, log_event, IS_POSTGRES
+from server.services.attachments import read_attachment
 from server.services.anti_spam import html_to_plain_text, personalize_template, append_unsubscribe_footer, check_google_account_safety
 
-# --- IPv4-Enforced SMTP Classes ---
+# --- IPv4-Prioritized Socket & SMTP Handlers ---
+def _connect_ipv4_preferred(host: str, port: int, timeout: Optional[float] = 15.0) -> socket.socket:
+    """
+    Connects to host:port prioritizing IPv4 (AF_INET) to prevent Linux/Render IPv6 ENETUNREACH errors.
+    Iterates across all resolved IPv4 IP addresses before falling back to IPv6.
+    """
+    last_err = None
+
+    # 1. First attempt: resolve and try all IPv4 addresses
+    try:
+        ipv4_candidates = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror as ge:
+        ipv4_candidates = []
+        last_err = ge
+
+    for af, socktype, proto, canonname, sa in ipv4_candidates:
+        s = None
+        try:
+            s = socket.socket(af, socktype, proto)
+            if timeout is not None:
+                s.settimeout(timeout)
+            s.connect(sa)
+            return s
+        except OSError as e:
+            last_err = e
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    # 2. Fallback: if IPv4 DNS yielded nothing, try general AF_UNSPEC
+    if not ipv4_candidates:
+        try:
+            any_candidates = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            for af, socktype, proto, canonname, sa in any_candidates:
+                s = None
+                try:
+                    s = socket.socket(af, socktype, proto)
+                    if timeout is not None:
+                        s.settimeout(timeout)
+                    s.connect(sa)
+                    return s
+                except OSError as e:
+                    last_err = e
+                    if s:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+        except socket.gaierror as ge:
+            raise OSError(f"Could not resolve SMTP server hostname '{host}': {ge}") from ge
+
+    if last_err:
+        raise last_err
+    raise OSError(f"Could not connect to {host}:{port}")
+
 class IPv4SMTP(smtplib.SMTP):
     """SMTP client strictly using IPv4 to avoid Linux/Render IPv6 ENETUNREACH errors."""
     def _get_socket(self, host, port, timeout):
-        res = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
-        err = None
-        for af, socktype, proto, canonname, sa in res:
-            try:
-                s = socket.socket(af, socktype, proto)
-                if timeout is not None:
-                    s.settimeout(timeout)
-                s.connect(sa)
-                return s
-            except OSError as e:
-                err = e
-                s.close()
-        if err:
-            raise err
-        raise OSError(f"Could not connect to {host}:{port}")
+        return _connect_ipv4_preferred(host, port, timeout)
 
 class IPv4SMTP_SSL(smtplib.SMTP_SSL):
     """SMTP_SSL client strictly using IPv4 to avoid Linux/Render IPv6 ENETUNREACH errors."""
     def _get_socket(self, host, port, timeout):
-        res = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
-        err = None
-        for af, socktype, proto, canonname, sa in res:
-            try:
-                s = socket.socket(af, socktype, proto)
-                if timeout is not None:
-                    s.settimeout(timeout)
-                s.connect(sa)
-                server_hostname = self._host if self._host else host
-                return self.context.wrap_socket(s, server_hostname=server_hostname)
-            except OSError as e:
-                err = e
-                s.close()
-        if err:
-            raise err
-        raise OSError(f"Could not connect to {host}:{port}")
+        raw_sock = _connect_ipv4_preferred(host, port, timeout)
+        server_hostname = self._host if self._host else host
+        return self.context.wrap_socket(raw_sock, server_hostname=server_hostname)
 
 def create_smtp_client(smtp_host: str, smtp_port: int, timeout: int = 15):
-    """Establishes an SMTP connection with IPv4 priority, safe STARTTLS, and clear diagnostic errors."""
+    """
+    Establishes an SMTP connection prioritizing IPv4 with automatic STARTTLS/SSL negotiation.
+    Provides clear, production-ready diagnostics for cloud deployments like Render.
+    """
+    smtp_host = str(smtp_host).strip()
+    smtp_port = int(smtp_port)
+
     try:
         if smtp_port == 465:
-            try:
-                server = IPv4SMTP_SSL(smtp_host, smtp_port, timeout=timeout)
-            except Exception:
-                server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout)
+            # Direct SSL
+            server = IPv4SMTP_SSL(smtp_host, smtp_port, timeout=timeout)
+            server.ehlo()
         else:
-            try:
-                server = IPv4SMTP(smtp_host, smtp_port, timeout=timeout)
-            except Exception:
-                server = smtplib.SMTP(smtp_host, smtp_port, timeout=timeout)
-            
+            # Plain or STARTTLS (ports 587, 2525, 25, etc.)
+            server = IPv4SMTP(smtp_host, smtp_port, timeout=timeout)
             server.ehlo()
             if server.has_extn("starttls"):
-                server.starttls()
+                tls_context = ssl.create_default_context()
+                server.starttls(context=tls_context)
                 server.ehlo()
         return server
     except OSError as e:
         err_text = str(e).lower()
-        if getattr(e, "errno", None) == 101 or "network is unreachable" in err_text or "timed out" in err_text or "connection refused" in err_text:
-            raise OSError(
-                f"[Errno 101] Network is unreachable connecting to {smtp_host}:{smtp_port}. "
-                "Render Free Tier blocks outbound SMTP ports 25, 465, and 587 by default. "
-                "Solutions: (1) Use Resend API (HTTPS port 443, free 3,000 emails/mo, 100% reliable on Render), "
-                "(2) Use an SMTP relay on port 2525 (e.g. Brevo/SendGrid), or "
-                "(3) Upgrade Render instance to unblock SMTP ports."
-            ) from e
-        raise
-
-def send_via_resend_api(
-    api_key: str,
-    from_name: str,
-    from_email: str,
-    to_email: str,
-    subject: str,
-    html_body: str,
-    text_body: str,
-    unsubscribe_url: Optional[str] = None,
-    attachment_path: Optional[str] = None,
-    attachment_filename: Optional[str] = None,
-) -> (bool, str):
-    """Dispatches email directly via Resend REST API over HTTPS port 443."""
-    try:
-        url = "https://api.resend.com/emails"
-        headers = {
-            "Authorization": f"Bearer {api_key.strip()}",
-            "Content-Type": "application/json",
-            "User-Agent": "ColdMail/1.0"
-        }
-        
-        sender = f"{from_name} <{from_email}>" if from_name else from_email
-        payload = {
-            "from": sender,
-            "to": [to_email],
-            "subject": subject,
-            "html": html_body,
-            "text": text_body
-        }
-        
-        if unsubscribe_url and unsubscribe_url != "#":
-            payload["headers"] = {
-                "List-Unsubscribe": f"<{unsubscribe_url}>",
-                "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"
-            }
-            
-        if attachment_path and os.path.exists(attachment_path):
-            with open(attachment_path, "rb") as f:
-                content_bytes = f.read()
-            b64_content = base64.b64encode(content_bytes).decode("utf-8")
-            fname = attachment_filename or os.path.basename(attachment_path)
-            payload["attachments"] = [
-                {
-                    "filename": fname,
-                    "content": b64_content
-                }
-            ]
-            
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST"
+        is_blocked_or_unreachable = (
+            getattr(e, "errno", None) in (101, 110, 111, 113, 10060, 10061) or
+            "network is unreachable" in err_text or
+            "timed out" in err_text or
+            "connection refused" in err_text
         )
-        
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return True, ""
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        try:
-            err_json = json.loads(err_body)
-            msg = err_json.get("message", err_body)
-        except Exception:
-            msg = err_body
-        return False, f"Resend API error ({e.code}): {msg}"
-    except Exception as e:
-        return False, f"Resend API error: {str(e)}"
+        if is_blocked_or_unreachable:
+            if smtp_port in (25, 465, 587):
+                raise OSError(
+                    f"Connection failed to {smtp_host}:{smtp_port} ({e}). "
+                    "Notice for Render deployments: Render Free Tier blocks outbound ports 25, 465, and 587. "
+                    "To send via SMTP on Render: (1) Use an SMTP relay on Port 2525 (e.g. Brevo at smtp-relay.brevo.com:2525, SendGrid at smtp.sendgrid.net:2525, or Mailjet - Port 2525 is open on Render Free), "
+                    "or (2) Upgrade your Render service to Starter ($7/mo) which unblocks ports 587 and 465 for Gmail and Outlook."
+                ) from e
+            else:
+                raise OSError(
+                    f"Connection failed to {smtp_host}:{smtp_port} ({e}). "
+                    "Please verify that the SMTP host and port are correct and reachable."
+                ) from e
+        raise
 
 class CampaignWorker:
     def __init__(self):
@@ -232,7 +207,7 @@ class CampaignWorker:
             if campaign_id not in self._running_campaigns:
                 break
 
-            c_user_id = campaign.get("user_id", "default") if isinstance(campaign, dict) or hasattr(campaign, "__getitem__") else "default"
+            c_user_id = dict(campaign).get("user_id", "default")
 
             # Check Google Account Daily Safety Limit
             from_email = get_setting("FROM_EMAIL", "", user_id=c_user_id)
@@ -356,32 +331,6 @@ def send_single_email(
         from_name = smtp_override.get("from_name") or get_setting("FROM_NAME", "ColdMail Outreach", user_id=user_id)
         from_email = smtp_override.get("from_email") or smtp_user
     else:
-        # Check active provider configuration
-        email_provider = get_setting("EMAIL_PROVIDER", "smtp", user_id=user_id).lower().strip()
-        resend_api_key = get_setting("RESEND_API_KEY", "", user_id=user_id).strip()
-
-        # If user selected Resend API or has Resend API key configured without SMTP user
-        primary_smtp_user = get_setting("SMTP_USER", "", user_id=user_id)
-        if email_provider == "resend" or (resend_api_key and not primary_smtp_user):
-            if not resend_api_key:
-                return False, "Resend API Key is missing. Please save your Resend API Key in Settings."
-            
-            f_name = get_setting("FROM_NAME", "ColdMail Outreach", user_id=user_id)
-            f_email = get_setting("FROM_EMAIL", "", user_id=user_id) or "onboarding@resend.dev"
-
-            return send_via_resend_api(
-                api_key=resend_api_key,
-                from_name=f_name,
-                from_email=f_email,
-                to_email=recipient_email,
-                subject=subject,
-                html_body=html_body,
-                text_body=text_body,
-                unsubscribe_url=unsubscribe_url,
-                attachment_path=attachment_path,
-                attachment_filename=attachment_filename,
-            )
-
         # Check if user has active multi-inbox SMTP accounts in pool
         conn_pool = get_db()
         cur_pool = conn_pool.cursor()
@@ -424,13 +373,18 @@ def send_single_email(
             from_email = get_setting("FROM_EMAIL", smtp_user, user_id=user_id)
 
     if not smtp_user or not smtp_pass:
-        return False, "SMTP credentials missing in Settings (Username or App Password is empty)."
+        return False, "SMTP credentials missing (Username or App Password is not configured in Settings)."
 
-    # Automatically clean spaces from 16-character App Passwords (e.g. 'abcd efgh ijkl mnop')
+    # Automatically clean whitespace from passwords (e.g. Google's 16-character App Passwords 'abcd efgh ijkl mnop')
     smtp_pass = smtp_pass.strip()
-    clean_key = smtp_pass.replace(" ", "")
-    if len(clean_key) == 16:
-        smtp_pass = clean_key
+    clean_pass = smtp_pass.replace(" ", "")
+    if len(clean_pass) == 16:
+        smtp_pass = clean_pass
+
+    if not from_email:
+        from_email = smtp_user
+    if not from_name:
+        from_name = from_email.split("@")[0]
 
     try:
         msg = MIMEMultipart("alternative")
@@ -453,14 +407,12 @@ def send_single_email(
         msg.attach(part_html)
 
         # PDF Attachment
-        if attachment_path and os.path.exists(attachment_path):
-            with open(attachment_path, "rb") as f:
-                pdf_data = f.read()
-            filename = attachment_filename or os.path.basename(attachment_path)
+        if attachment_path:
+            stored_name, pdf_data = read_attachment(attachment_path, user_id)
+            filename = attachment_filename or stored_name
             part_pdf = MIMEApplication(pdf_data, Name=filename)
             part_pdf['Content-Disposition'] = f'attachment; filename="{filename}"'
             
-            # Encapsulate as mixed if attachment present
             outer_msg = MIMEMultipart("mixed")
             for k, v in msg.items():
                 outer_msg[k] = v
@@ -472,9 +424,17 @@ def send_single_email(
 
         # Establish SMTP connection with IPv4 priority & diagnostic error catching
         server = create_smtp_client(smtp_host, smtp_port, timeout=15)
-        server.login(smtp_user, smtp_pass)
-        server.send_message(final_send_msg)
-        server.quit()
+        try:
+            server.login(smtp_user, smtp_pass)
+            server.send_message(final_send_msg)
+        finally:
+            try:
+                server.quit()
+            except Exception:
+                try:
+                    server.close()
+                except Exception:
+                    pass
 
         if account_id:
             try:
@@ -490,8 +450,23 @@ def send_single_email(
                 pass
 
         return True, ""
+    except smtplib.SMTPAuthenticationError as e:
+        err_detail = e.smtp_error.decode('utf-8', errors='ignore') if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
+        return False, (
+            f"SMTP Authentication Failed ({e.smtp_code}): {err_detail}. "
+            "Please check your SMTP Username and Password. "
+            "For Gmail: make sure 2-Step Verification is enabled and use a 16-character App Password (not your regular Google password)."
+        )
+    except smtplib.SMTPSenderRefused as e:
+        return False, f"Sender address rejected by SMTP server: {e}"
+    except smtplib.SMTPRecipientsRefused as e:
+        return False, f"Recipient address rejected by SMTP server: {e}"
+    except smtplib.SMTPException as e:
+        return False, f"SMTP Protocol Error: {str(e)}"
+    except OSError as e:
+        return False, f"SMTP Network Error: {str(e)}"
     except Exception as e:
-        return False, str(e)
+        return False, f"Failed to send email: {str(e)}"
 
 # Global Worker Singleton instance
 worker = CampaignWorker()

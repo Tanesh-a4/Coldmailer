@@ -33,6 +33,11 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
   const [contacts, setContacts] = useState([]);
   const [selectedContactIds, setSelectedContactIds] = useState([]);
   const [contactSearch, setContactSearch] = useState('');
+
+  // Contact Lists / Audience Segments targeting
+  const [contactLists, setContactLists] = useState([]);
+  const [selectedListIds, setSelectedListIds] = useState([]);
+  const [audienceMode, setAudienceMode] = useState('lists'); // 'lists' | 'contacts'
   
   // Anti-spam jitter & settings
   const [minDelay, setMinDelay] = useState(30);
@@ -81,6 +86,17 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
     );
   }, [contacts, contactSearch]);
 
+  // Total recipient count depending on audienceMode
+  const totalRecipientCount = useMemo(() => {
+    if (audienceMode === 'lists') {
+      if (selectedListIds.length === 0) return 0;
+      return contactLists
+        .filter(l => selectedListIds.includes(l.id))
+        .reduce((sum, l) => sum + (l.contact_count || 0), 0);
+    }
+    return selectedContactIds.length;
+  }, [audienceMode, selectedListIds, selectedContactIds, contactLists]);
+
   // Word count and readability stats
   const contentStats = useMemo(() => {
     const text = bodyHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -90,14 +106,78 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
     return { words, readingTimeSec, spintaxCount };
   }, [bodyHtml]);
 
-  useEffect(() => {
-    fetchContacts();
-    if (editingCampaignId) {
-      fetchEditingCampaign(editingCampaignId);
+  const [existingCampaignStatus, setExistingCampaignStatus] = useState(null);
+
+  const resetToNewCampaign = (loadedContacts = contacts, loadedLists = contactLists) => {
+    setName('Outreach Sequence #' + Math.floor(Math.random() * 1000));
+    setExistingCampaignStatus(null);
+    const defaultStep1 = {
+      step_number: 1,
+      delay_days: 0,
+      subject: 'Quick question regarding {{Company Name}}',
+      body_html: 'Hi {{First Name}},\n\nI hope you are having a great week.\n\nI noticed your role as {{Title}} at {{Company Name}} and wanted to reach out regarding our platform.\n\nWould you have 5 minutes for a quick chat next week?\n\nBest regards,\nColdMail Team'
+    };
+    setSteps([defaultStep1]);
+    setActiveStep(1);
+    setMinDelay(30);
+    setMaxDelay(90);
+    setScheduledAt('');
+    setAttachment(null);
+    if (loadedLists && loadedLists.length > 0) {
+      setAudienceMode('lists');
+      setSelectedListIds(loadedLists.map(l => l.id));
     } else {
-      runSpamCheck(subject, bodyHtml);
+      setAudienceMode('contacts');
+      const validIds = (loadedContacts || []).filter(c => c.mx_valid === 1 && c.is_unsubscribed === 0).map(c => c.id);
+      setSelectedContactIds(validIds);
     }
+    runSpamCheck(defaultStep1.subject, defaultStep1.body_html);
+  };
+
+  useEffect(() => {
+    let isCancelled = false;
+    const initialize = async () => {
+      let fetchedContacts = [];
+      let fetchedLists = [];
+      try {
+        const [cRes, lRes] = await Promise.all([
+          fetch(`${API_BASE}/api/contacts`),
+          fetch(`${API_BASE}/api/contact-lists`)
+        ]);
+        fetchedContacts = await cRes.json();
+        fetchedLists = await lRes.json();
+        if (!isCancelled) {
+          if (Array.isArray(fetchedContacts)) setContacts(fetchedContacts);
+          if (Array.isArray(fetchedLists)) setContactLists(fetchedLists);
+        }
+      } catch (e) {
+        console.error('Error fetching initial audience data:', e);
+      }
+
+      if (!isCancelled) {
+        if (editingCampaignId) {
+          await fetchEditingCampaign(editingCampaignId);
+        } else {
+          resetToNewCampaign(fetchedContacts, fetchedLists);
+        }
+      }
+    };
+
+    initialize();
+    return () => { isCancelled = true; };
   }, [editingCampaignId]);
+
+  const fetchContactLists = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/contact-lists`);
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setContactLists(data);
+      }
+    } catch (err) {
+      console.error('Error fetching contact lists:', err);
+    }
+  };
 
   const fetchContacts = async () => {
     try {
@@ -105,16 +185,9 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
       const data = await res.json();
       if (Array.isArray(data)) {
         setContacts(data);
-        if (!editingCampaignId) {
-          const validIds = data.filter(c => c.mx_valid === 1 && c.is_unsubscribed === 0).map(c => c.id);
-          setSelectedContactIds(validIds);
-        }
-      } else {
-        setContacts([]);
       }
     } catch (err) {
       console.error('Error fetching contacts:', err);
-      setContacts([]);
     }
   };
 
@@ -122,46 +195,110 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
     try {
       const res = await fetch(`${API_BASE}/api/campaigns/${id}`);
       const data = await res.json();
-      if (data.campaign) {
-        setName(data.campaign.name);
-        setMinDelay(data.campaign.min_delay_sec || 30);
-        setMaxDelay(data.campaign.max_delay_sec || 90);
+      if (data && data.campaign) {
+        setExistingCampaignStatus(data.campaign.status || 'draft');
+        setName(data.campaign.name || '');
+        setMinDelay(data.campaign.min_delay_sec ?? 30);
+        setMaxDelay(data.campaign.max_delay_sec ?? 90);
+
+        // Schedule Time (formatted for <input type="datetime-local">)
+        if (data.campaign.scheduled_at) {
+          try {
+            const dt = new Date(data.campaign.scheduled_at);
+            if (!isNaN(dt.getTime())) {
+              const localIso = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000)
+                .toISOString()
+                .slice(0, 16);
+              setScheduledAt(localIso);
+            } else {
+              setScheduledAt('');
+            }
+          } catch (e) {
+            setScheduledAt('');
+          }
+        } else {
+          setScheduledAt('');
+        }
+
+        // Attachment
         if (data.campaign.attachment_filename) {
           setAttachment({
             filename: data.campaign.attachment_filename,
             path: data.campaign.attachment_path,
             size_kb: 'Attached'
           });
+        } else {
+          setAttachment(null);
         }
-        
-        // Fetch Steps
-        try {
-          const stepsRes = await fetch(`${API_BASE}/api/campaigns/${id}/steps`);
-          const stepsData = await stepsRes.json();
-          if (stepsData.steps && stepsData.steps.length > 0) {
-            setSteps(stepsData.steps);
-            runSpamCheck(stepsData.steps[0].subject, stepsData.steps[0].body_html);
-          } else {
-            setSteps([{
-              step_number: 1,
-              delay_days: 0,
-              subject: data.campaign.subject,
-              body_html: data.campaign.body_html.replace(/<br\s*\/?>/gi, '\n')
-            }]);
-            runSpamCheck(data.campaign.subject, data.campaign.body_html);
+
+        // Step 1
+        const step1 = {
+          step_number: 1,
+          delay_days: 0,
+          subject: data.campaign.subject || '',
+          body_html: (data.campaign.body_html || '').replace(/<br\s*\/?>/gi, '\n')
+        };
+
+        // Follow-up Sequence Steps
+        let followUpList = [];
+        let rawSteps = data.steps;
+        if (!rawSteps || rawSteps.length === 0) {
+          try {
+            const stepsRes = await fetch(`${API_BASE}/api/campaigns/${id}/steps`);
+            const sData = await stepsRes.json();
+            rawSteps = Array.isArray(sData) ? sData : (sData?.steps || []);
+          } catch (e) {
+            rawSteps = [];
           }
-        } catch (e) {
-          setSteps([{
-            step_number: 1,
-            delay_days: 0,
-            subject: data.campaign.subject,
-            body_html: data.campaign.body_html.replace(/<br\s*\/?>/gi, '\n')
-          }]);
-          runSpamCheck(data.campaign.subject, data.campaign.body_html);
+        }
+
+        if (Array.isArray(rawSteps) && rawSteps.length > 0) {
+          followUpList = rawSteps
+            .filter(s => s.step_number > 1)
+            .map(s => ({
+              id: s.id,
+              step_number: s.step_number,
+              delay_days: s.delay_days ?? 3,
+              subject: s.subject || '',
+              body_html: (s.body_html || '').replace(/<br\s*\/?>/gi, '\n')
+            }));
+        }
+
+        const assembledSteps = [step1, ...followUpList];
+        setSteps(assembledSteps);
+        setActiveStep(1);
+        runSpamCheck(step1.subject, step1.body_html);
+
+        // Retain and restore Audience (Contacts / Lists)
+        const contactIdsFromCamp = Array.isArray(data.contacts)
+          ? data.contacts.map(c => c.id || c.contact_id).filter(Boolean)
+          : [];
+        setSelectedContactIds(contactIdsFromCamp);
+
+        let parsedListIds = [];
+        if (Array.isArray(data.campaign.target_list_ids)) {
+          parsedListIds = data.campaign.target_list_ids;
+        } else if (typeof data.campaign.target_list_ids === 'string' && data.campaign.target_list_ids.trim()) {
+          try {
+            parsedListIds = JSON.parse(data.campaign.target_list_ids);
+          } catch (e) {
+            parsedListIds = [];
+          }
+        }
+
+        if (parsedListIds.length > 0) {
+          setSelectedListIds(parsedListIds);
+          setAudienceMode('lists');
+        } else if (contactIdsFromCamp.length > 0) {
+          setSelectedListIds([]);
+          setAudienceMode('contacts');
+        } else {
+          setSelectedListIds([]);
+          setAudienceMode('contacts');
         }
       }
     } catch (err) {
-      console.error('Error loading campaign:', err);
+      console.error('Error loading campaign to edit:', err);
     }
   };
 
@@ -421,11 +558,18 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
     }
   };
 
-  const handleSubmit = async (e) => {
+  const handleSubmit = async (e, isDraft = false, launchNow = false) => {
     if (e && e.preventDefault) e.preventDefault();
-    if (selectedContactIds.length === 0) {
-      alert('Please select at least 1 contact recipient.');
-      return;
+    if (audienceMode === 'lists') {
+      if (selectedListIds.length === 0) {
+        alert('Please select at least 1 contact list to target.');
+        return;
+      }
+    } else {
+      if (selectedContactIds.length === 0) {
+        alert('Please select at least 1 contact recipient.');
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -434,7 +578,8 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
         name,
         subject: steps[0].subject,
         body_html: steps[0].body_html.replace(/\n/g, '<br/>'),
-        contact_ids: selectedContactIds,
+        contact_ids: audienceMode === 'contacts' ? selectedContactIds : [],
+        list_ids: audienceMode === 'lists' ? selectedListIds : [],
         scheduled_at: scheduledAt ? new Date(scheduledAt).toISOString() : null,
         min_delay_sec: Number(minDelay),
         max_delay_sec: Number(maxDelay),
@@ -442,7 +587,14 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
         daily_limit: 200,
         track_opens: true,
         attachment_filename: attachment ? attachment.filename : null,
-        attachment_path: attachment ? attachment.path : null
+        attachment_path: attachment ? attachment.path : null,
+        status: isDraft ? 'draft' : (launchNow ? 'sending' : (scheduledAt ? 'scheduled' : (editingCampaignId ? undefined : 'draft'))),
+        steps: steps.map(s => ({
+          step_number: s.step_number,
+          delay_days: Number(s.delay_days) || 0,
+          subject: s.subject,
+          body_html: s.body_html.replace(/\n/g, '<br/>')
+        }))
       };
 
       const endpoint = editingCampaignId 
@@ -460,31 +612,40 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
       if (res.ok) {
         const campId = editingCampaignId || data.id;
         
-        // Save follow-up sequence steps
-        for (let i = 1; i < steps.length; i++) {
-          const step = steps[i];
-          await fetch(`${API_BASE}/api/campaigns/${campId}/steps`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              step_number: step.step_number,
-              delay_days: Number(step.delay_days) || 3,
-              subject: step.subject,
-              body_html: step.body_html.replace(/\n/g, '<br/>')
-            })
-          });
+        // Save follow-up sequence steps concurrently with Promise.all
+        if (steps.length > 1) {
+          const stepPromises = [];
+          for (let i = 1; i < steps.length; i++) {
+            const step = steps[i];
+            stepPromises.push(
+              fetch(`${API_BASE}/api/campaigns/${campId}/steps`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  step_number: step.step_number,
+                  delay_days: Number(step.delay_days) || 3,
+                  subject: step.subject,
+                  body_html: step.body_html.replace(/\n/g, '<br/>')
+                })
+              })
+            );
+          }
+          await Promise.all(stepPromises);
         }
 
-        if (!scheduledAt && !editingCampaignId) {
+        // Trigger start if user launched immediately
+        if (!isDraft && !scheduledAt && (!editingCampaignId || launchNow || existingCampaignStatus === 'draft')) {
           await fetch(`${API_BASE}/api/campaigns/${campId}/start`, { method: 'POST' });
         }
+
         if (setEditingCampaignId) setEditingCampaignId(null);
         setActiveTab('campaigns');
       } else {
-        alert('Error saving campaign: ' + JSON.stringify(data));
+        alert('Error saving campaign: ' + (data.detail || JSON.stringify(data)));
       }
     } catch (err) {
       console.error('Submit campaign error:', err);
+      alert('Failed to communicate with server while saving campaign.');
     } finally {
       setSubmitting(false);
     }
@@ -566,19 +727,37 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
               Cancel Edit
             </button>
           )}
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={(e) => handleSubmit(e, true)}
+            disabled={submitting}
+            title="Save changes as a draft without sending"
+            style={{ padding: '8px 16px', fontSize: '0.875rem' }}
+          >
+            <FileText size={15} /> Save as Draft
+          </button>
+
           <button
             type="button"
             className="btn btn-primary"
-            onClick={handleSubmit}
+            onClick={(e) => handleSubmit(e, false, editingCampaignId && existingCampaignStatus === 'draft')}
             disabled={submitting}
             style={{ padding: '8px 18px', fontSize: '0.875rem' }}
           >
             {submitting ? (
               <><Loader2 size={16} className="spin" /> Saving...</>
             ) : editingCampaignId ? (
-              <><Save size={16} /> Save Changes</>
+              existingCampaignStatus === 'draft' ? (
+                <><Send size={16} /> Launch Sequence ({totalRecipientCount})</>
+              ) : (
+                <><Save size={16} /> Save Changes</>
+              )
+            ) : scheduledAt ? (
+              <><Clock size={16} /> Schedule Launch</>
             ) : (
-              <><Send size={16} /> Launch Campaign ({selectedContactIds.length})</>
+              <><Send size={16} /> Launch Campaign ({totalRecipientCount})</>
             )}
           </button>
         </div>
@@ -1181,7 +1360,7 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
                 background: 'rgba(198, 137, 198, 0.25)',
                 color: '#8B9A6E'
               }}>
-                {selectedContactIds.length}
+                {totalRecipientCount}
               </span>
             </button>
           </div>
@@ -1318,98 +1497,231 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
 
           {/* TAB 3: AUDIENCE SELECTOR */}
           {rightPanelTab === 'audience' && (
-            <div className="glass-card" style={{ padding: '20px', maxHeight: '520px', display: 'flex', flexDirection: 'column' }}>
+            <div className="glass-card" style={{ padding: '20px', maxHeight: '540px', display: 'flex', flexDirection: 'column' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
                 <h3 style={{ fontSize: '1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Users size={16} style={{ color: '#8B9A6E' }} /> Recipient Audience
                 </h3>
                 <span style={{ fontSize: '0.78rem', color: '#8B9A6E', fontWeight: 600 }}>
-                  {selectedContactIds.length} of {contacts.length}
+                  {totalRecipientCount} Selected
                 </span>
               </div>
 
-              {/* Search Bar for Audience */}
-              <div style={{ position: 'relative', marginBottom: '10px' }}>
-                <Search size={14} style={{ position: 'absolute', left: '10px', top: '10px', color: '#7E97A6' }} />
-                <input 
-                  type="text" 
-                  className="form-input" 
-                  placeholder="Search contacts by name, company, email..." 
-                  value={contactSearch} 
-                  onChange={e => setContactSearch(e.target.value)}
-                  style={{ padding: '7px 12px 7px 32px', fontSize: '0.8rem' }}
-                />
+              {/* Mode Switcher: Contact Lists vs Custom Contacts */}
+              <div style={{ display: 'flex', background: 'rgba(255,255,255,0.05)', borderRadius: '6px', padding: '3px', marginBottom: '12px' }}>
+                <button
+                  type="button"
+                  onClick={() => setAudienceMode('lists')}
+                  style={{
+                    flex: 1,
+                    padding: '6px',
+                    border: 'none',
+                    borderRadius: '4px',
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    background: audienceMode === 'lists' ? '#8B9A6E' : 'transparent',
+                    color: audienceMode === 'lists' ? '#fff' : '#94a3b8',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <Layers size={13} style={{ display: 'inline', marginRight: '4px', verticalAlign: '-1px' }} />
+                  Target Lists ({contactLists.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAudienceMode('contacts')}
+                  style={{
+                    flex: 1,
+                    padding: '6px',
+                    border: 'none',
+                    borderRadius: '4px',
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    background: audienceMode === 'contacts' ? '#8B9A6E' : 'transparent',
+                    color: audienceMode === 'contacts' ? '#fff' : '#94a3b8',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  <Users size={13} style={{ display: 'inline', marginRight: '4px', verticalAlign: '-1px' }} />
+                  Custom Leads ({contacts.length})
+                </button>
               </div>
 
-              {/* Bulk Select Options */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', marginBottom: '8px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', cursor: 'pointer', color: '#8B9A6E' }}>
-                  <input 
-                    type="checkbox" 
-                    className="custom-checkbox"
-                    onChange={toggleSelectAll} 
-                    checked={selectedContactIds.length === contacts.length && contacts.length > 0} 
-                  />
-                  Select All ({contacts.length})
-                </label>
+              {/* MODE A: TARGET BY CONTACT LISTS */}
+              {audienceMode === 'lists' ? (
+                <div style={{ overflowY: 'auto', flex: 1, paddingRight: '4px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {contactLists.length === 0 ? (
+                    <div style={{ textAlign: 'center', padding: '28px 8px', color: '#7E97A6', fontSize: '0.8rem' }}>
+                      <p style={{ marginBottom: '10px' }}>No contact lists created yet.</p>
+                      <button 
+                        type="button" 
+                        onClick={() => setActiveTab('contacts')} 
+                        style={{ background: 'none', border: 'none', color: '#8B9A6E', textDecoration: 'underline', cursor: 'pointer', fontSize: '0.8rem', fontWeight: 600 }}
+                      >
+                        Create your first list in Contacts
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '6px', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+                        <span style={{ fontSize: '0.74rem', color: '#B8CBD0', fontWeight: 600 }}>Select Lists for this Sequence:</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (selectedListIds.length === contactLists.length) {
+                              setSelectedListIds([]);
+                            } else {
+                              setSelectedListIds(contactLists.map(l => l.id));
+                            }
+                          }}
+                          style={{ background: 'none', border: 'none', color: '#8B9A6E', fontSize: '0.72rem', cursor: 'pointer' }}
+                        >
+                          {selectedListIds.length === contactLists.length ? 'Deselect All' : 'Select All Lists'}
+                        </button>
+                      </div>
 
-                {contactSearch && (
-                  <button 
-                    type="button" 
-                    onClick={toggleSelectFiltered}
-                    style={{ background: 'none', border: 'none', color: '#8B9A6E', fontSize: '0.72rem', cursor: 'pointer' }}
-                  >
-                    Select Filtered ({filteredContacts.length})
-                  </button>
-                )}
-              </div>
-
-              {/* Contact List */}
-              <div style={{ overflowY: 'auto', flex: 1, paddingRight: '4px' }}>
-                {filteredContacts.length === 0 ? (
-                  <div style={{ textAlign: 'center', padding: '24px 0', color: '#7E97A6', fontSize: '0.8rem' }}>
-                    No contacts matched your search
+                      {contactLists.map(list => {
+                        const isChecked = selectedListIds.includes(list.id);
+                        return (
+                          <label
+                            key={list.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '10px',
+                              padding: '10px 12px',
+                              borderRadius: '6px',
+                              border: isChecked ? '1px solid #8B9A6E' : '1px solid rgba(255,255,255,0.06)',
+                              background: isChecked ? 'rgba(139, 154, 110, 0.12)' : 'rgba(255,255,255,0.02)',
+                              cursor: 'pointer',
+                              transition: 'all 0.12s ease'
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              className="custom-checkbox"
+                              checked={isChecked}
+                              onChange={() => {
+                                if (isChecked) {
+                                  setSelectedListIds(prev => prev.filter(id => id !== list.id));
+                                } else {
+                                  setSelectedListIds(prev => [...prev, list.id]);
+                                }
+                              }}
+                            />
+                            <div style={{ flex: 1, overflow: 'hidden' }}>
+                              <div style={{ fontWeight: 600, fontSize: '0.84rem', color: '#242921' }}>{list.name}</div>
+                              {list.description && (
+                                <div style={{ fontSize: '0.72rem', color: '#B8CBD0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {list.description}
+                                </div>
+                              )}
+                            </div>
+                            <span style={{
+                              fontSize: '0.72rem',
+                              fontWeight: 700,
+                              color: '#8B9A6E',
+                              background: 'rgba(139, 154, 110, 0.18)',
+                              padding: '2px 8px',
+                              borderRadius: '10px'
+                            }}>
+                              {list.contact_count || 0} Leads
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
+              ) : (
+                /* MODE B: TARGET BY INDIVIDUAL CONTACTS */
+                <>
+                  {/* Search Bar for Audience */}
+                  <div style={{ position: 'relative', marginBottom: '10px' }}>
+                    <Search size={14} style={{ position: 'absolute', left: '10px', top: '10px', color: '#7E97A6' }} />
+                    <input 
+                      type="text" 
+                      className="form-input" 
+                      placeholder="Search contacts by name, company, email..." 
+                      value={contactSearch} 
+                      onChange={e => setContactSearch(e.target.value)} 
+                      style={{ padding: '7px 12px 7px 32px', fontSize: '0.8rem' }}
+                    />
                   </div>
-                ) : (
-                  filteredContacts.map((c) => (
-                    <label 
-                      key={c.id} 
-                      style={{ 
-                        display: 'flex', 
-                        alignItems: 'center', 
-                        gap: '8px', 
-                        padding: '8px 6px', 
-                        borderBottom: '1px solid rgba(255,255,255,0.04)', 
-                        fontSize: '0.78rem', 
-                        cursor: 'pointer',
-                        borderRadius: '4px',
-                        background: selectedContactIds.includes(c.id) ? 'rgba(198, 137, 198, 0.08)' : 'transparent',
-                        transition: 'background 0.1s'
-                      }}
-                    >
+
+                  {/* Bulk Select Options */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', marginBottom: '8px' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', cursor: 'pointer', color: '#8B9A6E' }}>
                       <input 
                         type="checkbox" 
                         className="custom-checkbox"
-                        checked={selectedContactIds.includes(c.id)} 
-                        onChange={() => toggleSelectContact(c.id)} 
+                        onChange={toggleSelectAll} 
+                        checked={selectedContactIds.length === contacts.length && contacts.length > 0} 
                       />
-                      <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-                        <div style={{ fontWeight: 600, color: '#242921' }}>
-                          {c.first_name ? `${c.first_name} ${c.last_name || ''}` : c.email}
-                        </div>
-                        <div style={{ fontSize: '0.7rem', color: '#B8CBD0' }}>
-                          {c.company_name ? `${c.company_name} • ` : ''}{c.email}
-                        </div>
-                      </div>
-                      {c.mx_valid === 1 ? (
-                        <span style={{ fontSize: '0.65rem', color: '#4EBA9B', background: 'rgba(16, 185, 129, 0.1)', padding: '1px 5px', borderRadius: '4px' }}>MX Valid</span>
-                      ) : (
-                        <span style={{ fontSize: '0.65rem', color: '#F6AD55', background: 'rgba(245, 158, 11, 0.1)', padding: '1px 5px', borderRadius: '4px' }}>Unchecked</span>
-                      )}
+                      Select All ({contacts.length})
                     </label>
-                  ))
-                )}
-              </div>
+
+                    {contactSearch && (
+                      <button 
+                        type="button" 
+                        onClick={toggleSelectFiltered}
+                        style={{ background: 'none', border: 'none', color: '#8B9A6E', fontSize: '0.72rem', cursor: 'pointer' }}
+                      >
+                        Select Filtered ({filteredContacts.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Contact List */}
+                  <div style={{ overflowY: 'auto', flex: 1, paddingRight: '4px' }}>
+                    {filteredContacts.length === 0 ? (
+                      <div style={{ textAlign: 'center', padding: '24px 0', color: '#7E97A6', fontSize: '0.8rem' }}>
+                        No contacts matched your search
+                      </div>
+                    ) : (
+                      filteredContacts.map((c) => (
+                        <label 
+                          key={c.id} 
+                          style={{ 
+                            display: 'flex', 
+                            alignItems: 'center', 
+                            gap: '8px', 
+                            padding: '8px 6px', 
+                            borderBottom: '1px solid rgba(255,255,255,0.04)', 
+                            fontSize: '0.78rem', 
+                            cursor: 'pointer',
+                            borderRadius: '4px',
+                            background: selectedContactIds.includes(c.id) ? 'rgba(198, 137, 198, 0.08)' : 'transparent',
+                            transition: 'background 0.1s'
+                          }}
+                        >
+                          <input 
+                            type="checkbox" 
+                            className="custom-checkbox"
+                            checked={selectedContactIds.includes(c.id)} 
+                            onChange={() => toggleSelectContact(c.id)} 
+                          />
+                          <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                            <div style={{ fontWeight: 600, color: '#242921' }}>
+                              {c.first_name ? `${c.first_name} ${c.last_name || ''}` : c.email}
+                            </div>
+                            <div style={{ fontSize: '0.7rem', color: '#B8CBD0' }}>
+                              {c.company_name ? `${c.company_name} • ` : ''}{c.email}
+                            </div>
+                          </div>
+                          {c.mx_valid === 1 ? (
+                            <span style={{ fontSize: '0.65rem', color: '#4EBA9B', background: 'rgba(16, 185, 129, 0.1)', padding: '1px 5px', borderRadius: '4px' }}>MX Valid</span>
+                          ) : (
+                            <span style={{ fontSize: '0.65rem', color: '#F6AD55', background: 'rgba(245, 158, 11, 0.1)', padding: '1px 5px', borderRadius: '4px' }}>Unchecked</span>
+                          )}
+                        </label>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -1425,7 +1737,7 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
               </div>
               <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '8px', borderRadius: '6px' }}>
                 <div style={{ color: '#7E97A6' }}>Recipients</div>
-                <div style={{ fontWeight: 700, color: '#8B9A6E', fontSize: '1rem' }}>{selectedContactIds.length}</div>
+                <div style={{ fontWeight: 700, color: '#8B9A6E', fontSize: '1rem' }}>{totalRecipientCount}</div>
               </div>
             </div>
           </div>
@@ -1450,7 +1762,7 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', fontSize: '0.85rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <span style={{ color: '#B8CBD0' }}>Target Audience:</span>
-            <span style={{ fontWeight: 700, color: '#8B9A6E' }}>{selectedContactIds.length} Contacts</span>
+            <span style={{ fontWeight: 700, color: '#8B9A6E' }}>{totalRecipientCount} Contacts</span>
           </div>
           <div style={{ width: '1px', height: '16px', background: 'rgba(255, 255, 255, 0.1)' }} />
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -1466,7 +1778,7 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: '12px' }}>
+        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
           {editingCampaignId && (
             <button
               type="button"
@@ -1479,19 +1791,33 @@ export default function CampaignEditor({ setActiveTab, editingCampaignId, setEdi
 
           <button
             type="button"
+            className="btn btn-secondary"
+            onClick={(e) => handleSubmit(e, true)}
+            disabled={submitting}
+            style={{ padding: '10px 18px', fontSize: '0.9rem' }}
+          >
+            <FileText size={16} /> Save as Draft
+          </button>
+
+          <button
+            type="button"
             className="btn btn-primary"
-            onClick={handleSubmit}
+            onClick={(e) => handleSubmit(e, false, editingCampaignId && existingCampaignStatus === 'draft')}
             disabled={submitting}
             style={{ padding: '10px 24px', fontSize: '0.95rem' }}
           >
             {submitting ? (
-              <><Loader2 size={18} className="spin" /> Queuing Sequence...</>
+              <><Loader2 size={18} className="spin" /> Saving Sequence...</>
             ) : editingCampaignId ? (
-              <><Save size={18} /> Update Campaign Sequence</>
+              existingCampaignStatus === 'draft' ? (
+                <><Send size={18} /> Launch Outreach Sequence ({totalRecipientCount} Recipients)</>
+              ) : (
+                <><Save size={18} /> Save & Update Sequence</>
+              )
             ) : scheduledAt ? (
               <><Clock size={18} /> Schedule Outreach Launch</>
             ) : (
-              <><Send size={18} /> Launch Outreach Sequence ({selectedContactIds.length} Recipients)</>
+              <><Send size={18} /> Launch Outreach Sequence ({totalRecipientCount} Recipients)</>
             )}
           </button>
         </div>

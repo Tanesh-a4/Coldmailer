@@ -25,10 +25,34 @@ const TAB_TITLES = {
   'settings': 'SMTP Settings'
 };
 
+const getInitialTab = () => {
+  if (typeof window === 'undefined') return 'dashboard';
+  const hash = window.location.hash.replace('#', '').trim();
+  if (hash && TAB_TITLES[hash]) {
+    return hash;
+  }
+  const saved = localStorage.getItem('coldmail_active_tab');
+  if (saved && TAB_TITLES[saved]) {
+    return saved;
+  }
+  return 'dashboard';
+};
+
+const getInitialView = () => {
+  if (typeof window === 'undefined') return 'app';
+  if (window.location.hash === '#landing') return 'landing';
+  if (window.location.hash === '#login') return 'login';
+  const saved = localStorage.getItem('coldmail_current_view');
+  if (saved === 'landing' || saved === 'login') return saved;
+  return 'app';
+};
+
 function MainAppContent() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [currentView, setCurrentView] = useState('landing'); // 'landing', 'login', 'app'
-  const [activeTab, setActiveTab] = useState('dashboard');
+  const [isAuthenticated, setIsAuthenticated] = useState(() => {
+    return !!localStorage.getItem('coldmail_auth_token');
+  });
+  const [currentView, setCurrentView] = useState(getInitialView);
+  const [activeTab, setActiveTab] = useState(getInitialTab);
   const [editingCampaignId, setEditingCampaignId] = useState(null);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
 
@@ -65,7 +89,10 @@ function MainAppContent() {
       if (response.status === 401 && urlString.includes('/api/') && !urlString.includes('/api/auth/login')) {
         localStorage.removeItem('coldmail_auth_token');
         setIsAuthenticated(false);
-        setCurrentView('landing');
+        if (!CLERK_PUBLISHABLE_KEY) {
+          setCurrentView('login');
+          window.location.hash = '#login';
+        }
       }
       return response;
     };
@@ -73,40 +100,66 @@ function MainAppContent() {
     const token = localStorage.getItem('coldmail_auth_token');
     if (token) {
       setIsAuthenticated(true);
-      // If user navigated directly to #landing, honor it; otherwise show app
-      if (window.location.hash !== '#landing') {
-        setCurrentView('app');
-      }
     }
+
+    // Keep activeTab and view in sync with URL hash changes (browser Back/Forward)
+    const handleHashChange = () => {
+      const hash = window.location.hash.replace('#', '').trim();
+      if (hash === 'landing') {
+        setCurrentView('landing');
+      } else if (hash === 'login') {
+        setCurrentView('login');
+      } else if (TAB_TITLES[hash]) {
+        setCurrentView('app');
+        setActiveTab(hash);
+        localStorage.setItem('coldmail_active_tab', hash);
+        localStorage.setItem('coldmail_current_view', 'app');
+      }
+    };
+
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
   const handleLoginSuccess = () => {
     setIsAuthenticated(true);
     setCurrentView('app');
+    localStorage.setItem('coldmail_current_view', 'app');
+    const tab = getInitialTab();
+    window.location.hash = '#' + tab;
   };
 
   const handleLogout = () => {
     localStorage.removeItem('coldmail_auth_token');
     localStorage.removeItem('coldmail_username');
+    localStorage.removeItem('coldmail_active_tab');
+    localStorage.setItem('coldmail_current_view', 'landing');
     setIsAuthenticated(false);
     setCurrentView('landing');
+    window.location.hash = '#landing';
   };
 
   const handleEditCampaign = (id) => {
     setEditingCampaignId(id);
     setActiveTab('new-campaign');
+    localStorage.setItem('coldmail_active_tab', 'new-campaign');
+    localStorage.setItem('coldmail_current_view', 'app');
+    window.location.hash = '#new-campaign';
   };
 
   const handleNavTab = (tab) => {
     setIsMobileNavOpen(false);
     if (tab === 'landing') {
       setCurrentView('landing');
+      localStorage.setItem('coldmail_current_view', 'landing');
+      window.location.hash = '#landing';
       return;
     }
-    if (tab !== 'new-campaign') {
-      setEditingCampaignId(null);
-    }
+    setEditingCampaignId(null);
     setActiveTab(tab);
+    localStorage.setItem('coldmail_active_tab', tab);
+    localStorage.setItem('coldmail_current_view', 'app');
+    window.location.hash = '#' + tab;
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -176,28 +229,46 @@ function MainAppContent() {
     return (
       <>
         <SignedIn>
-          {currentView === 'landing' ? (
+          {currentView === 'landing' && window.location.hash === '#landing' ? (
             <LandingPage 
               isAuthenticated={true}
-              onSignIn={() => setCurrentView('app')}
-              onGetStarted={() => setCurrentView('app')}
+              onSignIn={() => {
+                setCurrentView('app');
+                localStorage.setItem('coldmail_current_view', 'app');
+                window.location.hash = '#' + activeTab;
+              }}
+              onGetStarted={() => {
+                setCurrentView('app');
+                localStorage.setItem('coldmail_current_view', 'app');
+                window.location.hash = '#' + activeTab;
+              }}
             />
           ) : (
             renderWorkspace()
           )}
         </SignedIn>
         <SignedOut>
-          {currentView === 'login' ? (
+          {currentView === 'login' || window.location.hash === '#login' ? (
             <LoginView 
               onLoginSuccess={handleLoginSuccess} 
               isClerkConfigured={true} 
-              onBackToLanding={() => setCurrentView('landing')}
+              onBackToLanding={() => {
+                setCurrentView('landing');
+                localStorage.setItem('coldmail_current_view', 'landing');
+                window.location.hash = '#landing';
+              }}
             />
           ) : (
             <LandingPage 
               isAuthenticated={false}
-              onSignIn={() => setCurrentView('login')}
-              onGetStarted={() => setCurrentView('login')}
+              onSignIn={() => {
+                setCurrentView('login');
+                window.location.hash = '#login';
+              }}
+              onGetStarted={() => {
+                setCurrentView('login');
+                window.location.hash = '#login';
+              }}
             />
           )}
         </SignedOut>
@@ -206,39 +277,49 @@ function MainAppContent() {
   }
 
   // Non-Clerk / Local Auth Mode
-  if (currentView === 'landing') {
-    return (
-      <LandingPage 
-        isAuthenticated={isAuthenticated}
-        onSignIn={() => {
-          if (isAuthenticated) {
-            setCurrentView('app');
-          } else {
-            setCurrentView('login');
-          }
-        }}
-        onGetStarted={() => {
-          if (isAuthenticated) {
-            setCurrentView('app');
-          } else {
-            setCurrentView('login');
-          }
-        }}
-      />
-    );
+  if (isAuthenticated && window.location.hash !== '#landing' && currentView !== 'landing') {
+    return renderWorkspace();
   }
 
-  if (currentView === 'login' || !isAuthenticated) {
+  if (currentView === 'login' || window.location.hash === '#login') {
     return (
       <LoginView 
         onLoginSuccess={handleLoginSuccess} 
         isClerkConfigured={false} 
-        onBackToLanding={() => setCurrentView('landing')}
+        onBackToLanding={() => {
+          setCurrentView('landing');
+          localStorage.setItem('coldmail_current_view', 'landing');
+          window.location.hash = '#landing';
+        }}
       />
     );
   }
 
-  return renderWorkspace();
+  return (
+    <LandingPage 
+      isAuthenticated={isAuthenticated}
+      onSignIn={() => {
+        if (isAuthenticated) {
+          setCurrentView('app');
+          localStorage.setItem('coldmail_current_view', 'app');
+          window.location.hash = '#' + activeTab;
+        } else {
+          setCurrentView('login');
+          window.location.hash = '#login';
+        }
+      }}
+      onGetStarted={() => {
+        if (isAuthenticated) {
+          setCurrentView('app');
+          localStorage.setItem('coldmail_current_view', 'app');
+          window.location.hash = '#' + activeTab;
+        } else {
+          setCurrentView('login');
+          window.location.hash = '#login';
+        }
+      }}
+    />
+  );
 }
 
 export default function App() {

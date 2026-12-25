@@ -515,6 +515,7 @@ select:-webkit-autofill {
 .badge-blue { background: rgba(139, 154, 110, 0.14); color: #5B6A43; border: 1px solid rgba(139, 154, 110, 0.35); }
 .badge-amber { background: rgba(217, 140, 63, 0.12); color: #B26A20; border: 1px solid rgba(217, 140, 63, 0.3); }
 .badge-rose { background: rgba(209, 90, 90, 0.12); color: #B03A3A; border: 1px solid rgba(209, 90, 90, 0.3); }
+.badge-neutral { background: rgba(148, 163, 184, 0.14); color: #64748b; border: 1px solid rgba(148, 163, 184, 0.35); }
 
 /* Table */
 .table-container {

@@ -2,7 +2,9 @@ import os
 import csv
 import io
 import re
+import json
 import smtplib
+import datetime
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Response, BackgroundTasks, Depends
 from pydantic import BaseModel
@@ -11,6 +13,8 @@ from server.database import get_db, get_setting, set_setting, log_event, recalcu
 from server.services.anti_spam import analyze_email_content, personalize_template, check_google_account_safety, resolve_spintax
 from server.services.domain_checker import check_domain_mx, audit_sender_domain
 from server.services.email_worker import worker, send_single_email
+from server.services.attachments import store_attachment, MAX_ATTACHMENT_BYTES
+from server.routes.apps_script_worker import enabled, configured, owner, PROVIDER
 from server.services.ai_service import generate_icebreaker, improve_email_copy, generate_subject_lines, generate_followup
 from server.auth import create_access_token, get_admin_credentials, verify_authenticated_user
 
@@ -39,14 +43,28 @@ class ContactUpdate(BaseModel):
 class ContactBulkDelete(BaseModel):
     contact_ids: List[int]
 
+class ContactListCreate(BaseModel):
+    name: str
+    description: Optional[str] = ""
+
+class ContactListAddMembers(BaseModel):
+    contact_ids: List[int]
+
 class SpintaxPreviewRequest(BaseModel):
     text: str
+
+class CampaignStepCreate(BaseModel):
+    step_number: int
+    delay_days: int = 3
+    subject: str
+    body_html: str
 
 class CampaignCreate(BaseModel):
     name: str
     subject: str
     body_html: str
-    contact_ids: List[int]
+    contact_ids: Optional[List[int]] = []
+    list_ids: Optional[List[int]] = None
     scheduled_at: Optional[str] = None
     min_delay_sec: int = 30
     max_delay_sec: int = 90
@@ -55,6 +73,8 @@ class CampaignCreate(BaseModel):
     track_opens: bool = True
     attachment_filename: Optional[str] = None
     attachment_path: Optional[str] = None
+    status: Optional[str] = None
+    steps: Optional[List[CampaignStepCreate]] = None
 
 class SpamCheckRequest(BaseModel):
     subject: str
@@ -120,12 +140,6 @@ class AiSubjectLinesRequest(BaseModel):
 class AiFollowupRequest(BaseModel):
     step_type: str
     subject: str
-
-class CampaignStepCreate(BaseModel):
-    step_number: int
-    delay_days: int
-    subject: str
-    body_html: str
 
 # --- 0. Authentication Routes ---
 @router.post("/auth/login")
@@ -444,7 +458,7 @@ def preview_spintax(payload: SpintaxPreviewRequest):
     return {"samples": samples}
 
 @router.post("/contacts/upload-csv")
-async def upload_contacts_csv(file: UploadFile = File(...), user: dict = Depends(verify_authenticated_user)):
+async def upload_contacts_csv(file: UploadFile = File(...), list_id: Optional[int] = Form(None), user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
     if not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files are supported.")
@@ -458,6 +472,7 @@ async def upload_contacts_csv(file: UploadFile = File(...), user: dict = Depends
 
     imported_count = 0
     skipped_count = 0
+    imported_contact_ids = []
     email_regex = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
 
     for row in reader:
@@ -558,15 +573,35 @@ async def upload_contacts_csv(file: UploadFile = File(...), user: dict = Depends
                         INSERT INTO contacts (user_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url, mx_valid)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """, (u_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url))
+                c_id = cursor.lastrowid
             
+            imported_contact_ids.append(c_id)
             imported_count += 1
         except Exception as e:
             skipped_count += 1
 
+    # If a list_id is specified, associate all imported contacts to that list
+    if list_id and imported_contact_ids:
+        items = [(u_id, list_id, cid) for cid in imported_contact_ids]
+        CHUNK_SIZE = 1000
+        for i in range(0, len(items), CHUNK_SIZE):
+            chunk = items[i:i + CHUNK_SIZE]
+            if IS_POSTGRES:
+                cursor.executemany("""
+                    INSERT INTO contact_list_items (user_id, list_id, contact_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (list_id, contact_id) DO NOTHING
+                """, chunk)
+            else:
+                cursor.executemany("""
+                    INSERT OR IGNORE INTO contact_list_items (user_id, list_id, contact_id)
+                    VALUES (?, ?, ?)
+                """, chunk)
+
     conn.commit()
     conn.close()
 
-    return {"status": "success", "imported": imported_count, "skipped": skipped_count}
+    return {"status": "success", "imported": imported_count, "skipped": skipped_count, "list_id": list_id}
 
 # --- 3. Campaigns API ---
 @router.get("/campaigns")
@@ -622,6 +657,13 @@ def get_campaign_detail(campaign_id: int, user: dict = Depends(verify_authentica
         raise HTTPException(status_code=404, detail="Campaign not found.")
 
     campaign = dict(row)
+    if campaign.get("target_list_ids"):
+        try:
+            campaign["target_list_ids"] = json.loads(campaign["target_list_ids"]) if isinstance(campaign["target_list_ids"], str) else campaign["target_list_ids"]
+        except Exception:
+            campaign["target_list_ids"] = []
+    else:
+        campaign["target_list_ids"] = []
 
     if IS_POSTGRES:
         cursor.execute("""
@@ -631,6 +673,9 @@ def get_campaign_detail(campaign_id: int, user: dict = Depends(verify_authentica
             WHERE cc.campaign_id = %s
         """, (campaign_id,))
         contacts = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("SELECT * FROM campaign_steps WHERE campaign_id = %s ORDER BY step_number ASC", (campaign_id,))
+        steps = [dict(r) for r in cursor.fetchall()]
 
         cursor.execute("SELECT * FROM logs WHERE campaign_id = %s ORDER BY id DESC LIMIT 100", (campaign_id,))
         logs = [dict(r) for r in cursor.fetchall()]
@@ -643,11 +688,14 @@ def get_campaign_detail(campaign_id: int, user: dict = Depends(verify_authentica
         """, (campaign_id,))
         contacts = [dict(r) for r in cursor.fetchall()]
 
+        cursor.execute("SELECT * FROM campaign_steps WHERE campaign_id = ? ORDER BY step_number ASC", (campaign_id,))
+        steps = [dict(r) for r in cursor.fetchall()]
+
         cursor.execute("SELECT * FROM logs WHERE campaign_id = ? ORDER BY id DESC LIMIT 100", (campaign_id,))
         logs = [dict(r) for r in cursor.fetchall()]
 
     conn.close()
-    return {"campaign": campaign, "contacts": contacts, "logs": logs}
+    return {"campaign": campaign, "contacts": contacts, "steps": steps, "logs": logs}
 
 @router.post("/campaigns")
 def create_campaign(campaign: CampaignCreate, user: dict = Depends(verify_authenticated_user)):
@@ -655,45 +703,114 @@ def create_campaign(campaign: CampaignCreate, user: dict = Depends(verify_authen
     conn = get_db()
     cursor = conn.cursor()
 
+    target_list_ids_str = json.dumps(campaign.list_ids) if campaign.list_ids else None
+    initial_status = campaign.status or ('scheduled' if campaign.scheduled_at else 'draft')
+
     if IS_POSTGRES:
         cursor.execute("""
-            INSERT INTO campaigns (user_id, name, subject, body_html, scheduled_at, min_delay_sec, max_delay_sec, batch_size, daily_limit, track_opens, attachment_filename, attachment_path)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """, (u_id, campaign.name, campaign.subject, campaign.body_html, campaign.scheduled_at,
+            INSERT INTO campaigns (user_id, name, subject, body_html, status, scheduled_at, min_delay_sec, max_delay_sec, batch_size, daily_limit, track_opens, attachment_filename, attachment_path, target_list_ids)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, (u_id, campaign.name, campaign.subject, campaign.body_html, initial_status, campaign.scheduled_at,
               campaign.min_delay_sec, campaign.max_delay_sec, campaign.batch_size,
               campaign.daily_limit, 1 if campaign.track_opens else 0,
-              campaign.attachment_filename, campaign.attachment_path))
+              campaign.attachment_filename, campaign.attachment_path, target_list_ids_str))
     else:
         cursor.execute("""
-            INSERT INTO campaigns (user_id, name, subject, body_html, scheduled_at, min_delay_sec, max_delay_sec, batch_size, daily_limit, track_opens, attachment_filename, attachment_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (u_id, campaign.name, campaign.subject, campaign.body_html, campaign.scheduled_at,
+            INSERT INTO campaigns (user_id, name, subject, body_html, status, scheduled_at, min_delay_sec, max_delay_sec, batch_size, daily_limit, track_opens, attachment_filename, attachment_path, target_list_ids)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (u_id, campaign.name, campaign.subject, campaign.body_html, initial_status, campaign.scheduled_at,
               campaign.min_delay_sec, campaign.max_delay_sec, campaign.batch_size,
               campaign.daily_limit, 1 if campaign.track_opens else 0,
-              campaign.attachment_filename, campaign.attachment_path))
+              campaign.attachment_filename, campaign.attachment_path, target_list_ids_str))
 
     campaign_id = cursor.lastrowid
 
-    # Associate contacts
-    for contact_id in campaign.contact_ids:
+    # Save follow-up steps if provided
+    if campaign.steps:
+        follow_ups = [s for s in campaign.steps if s.step_number > 1]
+        if follow_ups:
+            chunk = [(campaign_id, s.step_number, s.delay_days, s.subject, s.body_html) for s in follow_ups]
+            if IS_POSTGRES:
+                cursor.executemany("""
+                    INSERT INTO campaign_steps (campaign_id, step_number, delay_days, subject, body_html)
+                    VALUES (%s, %s, %s, %s, %s)
+                """, chunk)
+            else:
+                cursor.executemany("""
+                    INSERT INTO campaign_steps (campaign_id, step_number, delay_days, subject, body_html)
+                    VALUES (?, ?, ?, ?, ?)
+                """, chunk)
+
+    # Gather contact IDs: direct contact_ids + any contact IDs from list_ids
+    target_contact_ids = list(campaign.contact_ids or [])
+    if campaign.list_ids and len(campaign.list_ids) > 0:
+        placeholders = ', '.join(['%s' if IS_POSTGRES else '?'] * len(campaign.list_ids))
+        cursor.execute(f"""
+            SELECT DISTINCT cli.contact_id
+            FROM contact_list_items cli
+            JOIN contacts c ON cli.contact_id = c.id
+            WHERE cli.list_id IN ({placeholders}) AND cli.user_id = {'%s' if IS_POSTGRES else '?'}
+              AND c.mx_valid = 1 AND c.is_unsubscribed = 0
+        """, (*campaign.list_ids, u_id))
+        list_cids = [r[0] if not isinstance(r, dict) else r["contact_id"] for r in cursor.fetchall()]
+        target_contact_ids.extend(list_cids)
+
+    # Deduplicate while preserving order
+    seen = set()
+    deduped_ids = []
+    for cid in target_contact_ids:
+        if cid not in seen:
+            seen.add(cid)
+            deduped_ids.append(cid)
+
+    # Pre-calculate scheduled times in memory upfront
+    min_delay = campaign.min_delay_sec or 30
+    max_delay = campaign.max_delay_sec or 90
+    avg_delay = (min_delay + max_delay) / 2.0
+
+    now_dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    if campaign.scheduled_at:
+        try:
+            scheduled_at_str_clean = str(campaign.scheduled_at).replace('Z', '').replace('T', ' ')
+            base_dt = datetime.datetime.fromisoformat(scheduled_at_str_clean)
+            if base_dt < now_dt:
+                base_dt = now_dt
+        except Exception:
+            base_dt = now_dt
+    else:
+        base_dt = now_dt
+    if campaign.scheduled_at:
+        try:
+            base_dt = max(now_dt, datetime.datetime.fromisoformat(campaign.scheduled_at.replace("Z", "+00:00")).replace(tzinfo=None))
+        except ValueError:
+            pass
+
+    batch_data = []
+    for idx, cid in enumerate(deduped_ids):
+        calc_dt = base_dt + datetime.timedelta(seconds=idx * avg_delay)
+        calc_str = calc_dt.strftime("%Y-%m-%d %H:%M:%S")
+        batch_data.append((u_id, campaign_id, cid, 'pending', calc_str))
+
+    # Fast bulk insertion in chunks of 1,000
+    CHUNK_SIZE = 1000
+    for i in range(0, len(batch_data), CHUNK_SIZE):
+        chunk = batch_data[i:i + CHUNK_SIZE]
         if IS_POSTGRES:
-            cursor.execute("""
-                INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status)
-                VALUES (%s, %s, %s, 'pending')
-            """, (u_id, campaign_id, contact_id))
+            cursor.executemany("""
+                INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status, scheduled_time)
+                VALUES (%s, %s, %s, %s, %s)
+            """, chunk)
         else:
-            cursor.execute("""
-                INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status)
-                VALUES (?, ?, ?, 'pending')
-            """, (u_id, campaign_id, contact_id))
+            cursor.executemany("""
+                INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status, scheduled_time)
+                VALUES (?, ?, ?, ?, ?)
+            """, chunk)
 
     conn.commit()
     conn.close()
 
-    # Recalculate schedule times for queue items
-    recalculate_queue_schedule_times(campaign_id)
-
-    return {"status": "success", "id": campaign_id}
+    # Schedules were already populated in bulk - no slow second N-loop needed!
+    return {"status": "success", "id": campaign_id, "contacts_queued": len(deduped_ids)}
 
 @router.put("/campaigns/{campaign_id}")
 def update_campaign(campaign_id: int, campaign: CampaignCreate, user: dict = Depends(verify_authenticated_user)):
@@ -710,30 +827,54 @@ def update_campaign(campaign_id: int, campaign: CampaignCreate, user: dict = Dep
         conn.close()
         raise HTTPException(status_code=404, detail="Campaign not found.")
 
+    target_list_ids_str = json.dumps(campaign.list_ids) if campaign.list_ids else None
+    existing_status = existing["status"]
+    new_status = campaign.status if campaign.status else existing_status
+
     if IS_POSTGRES:
         cursor.execute("""
             UPDATE campaigns 
-            SET name = %s, subject = %s, body_html = %s, scheduled_at = %s, 
+            SET name = %s, subject = %s, body_html = %s, status = %s, scheduled_at = %s, 
                 min_delay_sec = %s, max_delay_sec = %s, batch_size = %s, 
                 daily_limit = %s, track_opens = %s, attachment_filename = %s, 
-                attachment_path = %s, updated_at = CURRENT_TIMESTAMP
+                attachment_path = %s, target_list_ids = %s, updated_at = CURRENT_TIMESTAMP
             WHERE id = %s AND user_id = %s
-        """, (campaign.name, campaign.subject, campaign.body_html, campaign.scheduled_at,
+        """, (campaign.name, campaign.subject, campaign.body_html, new_status, campaign.scheduled_at,
               campaign.min_delay_sec, campaign.max_delay_sec, campaign.batch_size,
               campaign.daily_limit, 1 if campaign.track_opens else 0,
-              campaign.attachment_filename, campaign.attachment_path, campaign_id, u_id))
+              campaign.attachment_filename, campaign.attachment_path, target_list_ids_str, campaign_id, u_id))
     else:
         cursor.execute("""
             UPDATE campaigns 
-            SET name = ?, subject = ?, body_html = ?, scheduled_at = ?, 
+            SET name = ?, subject = ?, body_html = ?, status = ?, scheduled_at = ?, 
                 min_delay_sec = ?, max_delay_sec = ?, batch_size = ?, 
                 daily_limit = ?, track_opens = ?, attachment_filename = ?, 
-                attachment_path = ?, updated_at = CURRENT_TIMESTAMP
+                attachment_path = ?, target_list_ids = ?, updated_at = CURRENT_TIMESTAMP
             WHERE id = ? AND user_id = ?
-        """, (campaign.name, campaign.subject, campaign.body_html, campaign.scheduled_at,
+        """, (campaign.name, campaign.subject, campaign.body_html, new_status, campaign.scheduled_at,
               campaign.min_delay_sec, campaign.max_delay_sec, campaign.batch_size,
               campaign.daily_limit, 1 if campaign.track_opens else 0,
-              campaign.attachment_filename, campaign.attachment_path, campaign_id, u_id))
+              campaign.attachment_filename, campaign.attachment_path, target_list_ids_str, campaign_id, u_id))
+
+    # Sync follow-up sequence steps
+    if campaign.steps is not None:
+        follow_ups = [s for s in campaign.steps if s.step_number > 1]
+        if IS_POSTGRES:
+            cursor.execute("DELETE FROM campaign_steps WHERE campaign_id = %s", (campaign_id,))
+            if follow_ups:
+                chunk = [(campaign_id, s.step_number, s.delay_days, s.subject, s.body_html) for s in follow_ups]
+                cursor.executemany("""
+                    INSERT INTO campaign_steps (campaign_id, step_number, delay_days, subject, body_html)
+                    VALUES (%s, %s, %s, %s, %s)
+                """, chunk)
+        else:
+            cursor.execute("DELETE FROM campaign_steps WHERE campaign_id = ?", (campaign_id,))
+            if follow_ups:
+                chunk = [(campaign_id, s.step_number, s.delay_days, s.subject, s.body_html) for s in follow_ups]
+                cursor.executemany("""
+                    INSERT INTO campaign_steps (campaign_id, step_number, delay_days, subject, body_html)
+                    VALUES (?, ?, ?, ?, ?)
+                """, chunk)
 
     # Sync contacts: remove old pending contacts, keep sent ones, add newly selected ones
     if IS_POSTGRES:
@@ -744,26 +885,62 @@ def update_campaign(campaign_id: int, campaign: CampaignCreate, user: dict = Dep
         cursor.execute("SELECT contact_id FROM campaign_contacts WHERE campaign_id = ?", (campaign_id,))
     existing_contacts = {r[0] if not isinstance(r, dict) else r["contact_id"] for r in cursor.fetchall()}
 
-    for contact_id in campaign.contact_ids:
-        if contact_id not in existing_contacts:
-            if IS_POSTGRES:
-                cursor.execute("""
-                    INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status)
-                    VALUES (%s, %s, %s, 'pending')
-                """, (u_id, campaign_id, contact_id))
-            else:
-                cursor.execute("""
-                    INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status)
-                    VALUES (?, ?, ?, 'pending')
-                """, (u_id, campaign_id, contact_id))
+    target_contact_ids = list(campaign.contact_ids or [])
+    if campaign.list_ids and len(campaign.list_ids) > 0:
+        placeholders = ', '.join(['%s' if IS_POSTGRES else '?'] * len(campaign.list_ids))
+        cursor.execute(f"""
+            SELECT DISTINCT cli.contact_id
+            FROM contact_list_items cli
+            JOIN contacts c ON cli.contact_id = c.id
+            WHERE cli.list_id IN ({placeholders}) AND cli.user_id = {'%s' if IS_POSTGRES else '?'}
+              AND c.mx_valid = 1 AND c.is_unsubscribed = 0
+        """, (*campaign.list_ids, u_id))
+        list_cids = [r[0] if not isinstance(r, dict) else r["contact_id"] for r in cursor.fetchall()]
+        target_contact_ids.extend(list_cids)
+
+    seen = set()
+    deduped_ids = []
+    for cid in target_contact_ids:
+        if cid not in seen and cid not in existing_contacts:
+            seen.add(cid)
+            deduped_ids.append(cid)
+
+    # Pre-calculate scheduled times for newly added contacts
+    min_delay = campaign.min_delay_sec or 30
+    max_delay = campaign.max_delay_sec or 90
+    avg_delay = (min_delay + max_delay) / 2.0
+    now_dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    base_dt = now_dt
+    if campaign.scheduled_at:
+        try:
+            base_dt = max(now_dt, datetime.datetime.fromisoformat(campaign.scheduled_at.replace("Z", "+00:00")).replace(tzinfo=None))
+        except ValueError:
+            pass
+
+    batch_data = []
+    for idx, cid in enumerate(deduped_ids):
+        calc_dt = base_dt + datetime.timedelta(seconds=idx * avg_delay)
+        calc_str = calc_dt.strftime("%Y-%m-%d %H:%M:%S")
+        batch_data.append((u_id, campaign_id, cid, 'pending', calc_str))
+
+    CHUNK_SIZE = 1000
+    for i in range(0, len(batch_data), CHUNK_SIZE):
+        chunk = batch_data[i:i + CHUNK_SIZE]
+        if IS_POSTGRES:
+            cursor.executemany("""
+                INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status, scheduled_time)
+                VALUES (%s, %s, %s, %s, %s)
+            """, chunk)
+        else:
+            cursor.executemany("""
+                INSERT INTO campaign_contacts (user_id, campaign_id, contact_id, status, scheduled_time)
+                VALUES (?, ?, ?, ?, ?)
+            """, chunk)
 
     conn.commit()
     conn.close()
 
-    # Recalculate schedule times for queue items
-    recalculate_queue_schedule_times(campaign_id)
-
-    return {"status": "updated", "id": campaign_id}
+    return {"status": "updated", "id": campaign_id, "contacts_queued": len(deduped_ids)}
 
 @router.get("/queue")
 def get_email_queue(campaign_id: Optional[int] = None, status: Optional[str] = None, user: dict = Depends(verify_authenticated_user)):
@@ -856,6 +1033,9 @@ async def start_or_resume_campaign(campaign_id: int, background_tasks: Backgroun
     conn.commit()
     conn.close()
 
+    if enabled(u_id):
+        return {"status": "sending", "campaign_id": campaign_id, "provider": PROVIDER}
+
     worker.resume_campaign(campaign_id)
 
     if not worker.is_running(campaign_id):
@@ -865,27 +1045,29 @@ async def start_or_resume_campaign(campaign_id: int, background_tasks: Backgroun
     return {"status": "sending", "campaign_id": campaign_id}
 
 @router.post("/campaigns/{campaign_id}/pause")
-def pause_campaign(campaign_id: int):
+def pause_campaign(campaign_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user["user_id"]
     worker.pause_campaign(campaign_id)
     conn = get_db()
     cursor = conn.cursor()
     if IS_POSTGRES:
-        cursor.execute("UPDATE campaigns SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = %s", (campaign_id,))
+        cursor.execute("UPDATE campaigns SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = %s AND user_id = %s", (campaign_id, u_id))
     else:
-        cursor.execute("UPDATE campaigns SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (campaign_id,))
+        cursor.execute("UPDATE campaigns SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?", (campaign_id, u_id))
     conn.commit()
     conn.close()
     return {"status": "paused"}
 
 @router.post("/campaigns/{campaign_id}/stop")
-def stop_campaign(campaign_id: int):
+def stop_campaign(campaign_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user["user_id"]
     worker.stop_campaign(campaign_id)
     conn = get_db()
     cursor = conn.cursor()
     if IS_POSTGRES:
-        cursor.execute("UPDATE campaigns SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = %s", (campaign_id,))
+        cursor.execute("UPDATE campaigns SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = %s AND user_id = %s", (campaign_id, u_id))
     else:
-        cursor.execute("UPDATE campaigns SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (campaign_id,))
+        cursor.execute("UPDATE campaigns SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?", (campaign_id, u_id))
     conn.commit()
     conn.close()
     return {"status": "stopped"}
@@ -911,23 +1093,16 @@ def delete_campaign(campaign_id: int, user: dict = Depends(verify_authenticated_
 # --- 4. File Upload (PDF Attachments) ---
 @router.post("/attachments/upload")
 @router.post("/campaigns/upload-attachment")
-async def upload_attachment(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith((".pdf", ".doc", ".docx")):
+async def upload_attachment(file: UploadFile = File(...), user: dict = Depends(verify_authenticated_user)):
+    filename = os.path.basename((file.filename or "").replace("\\", "/"))
+    if not filename.lower().endswith((".pdf", ".doc", ".docx")):
         raise HTTPException(status_code=400, detail="Only PDF and document attachments are supported.")
+    content = await file.read(MAX_ATTACHMENT_BYTES + 1)
+    if not content or len(content) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=400, detail="Attachment must be between 1 byte and 5 MB.")
+    ref = store_attachment(user["user_id"], filename, content)
+    return {"filename": filename, "path": ref, "size_kb": round(len(content)/1024, 1)}
 
-    upload_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "uploads")
-    os.makedirs(upload_dir, exist_ok=True)
-    
-    file_path = os.path.join(upload_dir, file.filename)
-    with open(file_path, "wb") as f:
-        content = await file.read()
-        f.write(content)
-
-    return {
-        "filename": file.filename,
-        "path": file_path,
-        "size_kb": round(len(content) / 1024, 1)
-    }
 
 # --- 5. Spam Check & Anti-Spam Tools ---
 @router.post("/spam-check")
@@ -983,6 +1158,10 @@ def get_smtp_settings(user: dict = Depends(verify_authenticated_user)):
 @router.post("/settings")
 def save_smtp_settings(settings: SmtpSettingsModel, user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
+    if settings.email_provider not in ("smtp", PROVIDER):
+        raise HTTPException(status_code=400, detail="Unsupported email provider.")
+    if settings.email_provider == PROVIDER and (not configured() or u_id != owner()):
+        raise HTTPException(status_code=400, detail="Configure WORKER_SECRET, JWT_SECRET and a strong admin password on Render first.")
     set_setting("SMTP_HOST", settings.smtp_host or "smtp.gmail.com", user_id=u_id)
     set_setting("SMTP_PORT", str(settings.smtp_port or 587), user_id=u_id)
     set_setting("SMTP_USER", settings.smtp_user or "", user_id=u_id)
@@ -991,25 +1170,38 @@ def save_smtp_settings(settings: SmtpSettingsModel, user: dict = Depends(verify_
     set_setting("FROM_EMAIL", settings.from_email or "", user_id=u_id)
     set_setting("APP_URL", settings.app_url or "http://localhost:8000", user_id=u_id)
     set_setting("RESEND_API_KEY", settings.resend_api_key or "", user_id=u_id)
+    # Pause existing active campaigns on provider transitions; resume explicitly after testing.
+    if get_setting("EMAIL_PROVIDER", "smtp", user_id=u_id) != settings.email_provider:
+        conn = get_db()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM campaigns WHERE user_id=? AND status IN ('sending','scheduled')", (u_id,))
+            active = cur.fetchall()
+            cur.execute("UPDATE campaigns SET status='paused' WHERE user_id=? AND status IN ('sending','scheduled')", (u_id,))
+            conn.commit()
+            for c in active:
+                worker.pause_campaign(c["id"])
+        finally:
+            conn.close()
     set_setting("EMAIL_PROVIDER", settings.email_provider or "smtp", user_id=u_id)
     return {"status": "saved"}
 
 @router.post("/smtp/test")
 def test_smtp_connection(req: TestSmtpRequest, user: dict = Depends(verify_authenticated_user)):
     u_id = user.get("user_id", "default")
-    provider = get_setting("EMAIL_PROVIDER", "smtp", user_id=u_id).lower().strip()
-    resend_key = get_setting("RESEND_API_KEY", "", user_id=u_id).strip()
+    if enabled(u_id):
+        raise HTTPException(status_code=400, detail="Use the Apps Script testEmail function or a one-recipient test campaign for this provider.")
     smtp_user = get_setting("SMTP_USER", "", user_id=u_id)
-    from_email = get_setting("FROM_EMAIL", smtp_user, user_id=u_id) or "onboarding@resend.dev"
+    from_email = get_setting("FROM_EMAIL", smtp_user, user_id=u_id) or smtp_user
 
-    if provider == "smtp" and not smtp_user and not resend_key:
-        raise HTTPException(status_code=400, detail="SMTP credentials are empty. Please save your SMTP username and App Password, or provide a Resend API key.")
+    if not smtp_user:
+        raise HTTPException(status_code=400, detail="SMTP credentials are empty. Please configure your SMTP Host, Port, Username, and Password in Settings.")
 
     success, err_msg = send_single_email(
         recipient_email=req.test_email,
         subject="🚀 ColdMail Test - Verification Email",
-        html_body=f"<h3>Hello!</h3><p>Your ColdMail delivery configuration is working perfectly for <b>{from_email}</b>.</p>",
-        text_body="Hello!\nYour ColdMail delivery configuration is working perfectly.",
+        html_body=f"<h3>Hello!</h3><p>Your ColdMail SMTP delivery configuration is working perfectly for <b>{from_email}</b>.</p>",
+        text_body=f"Hello!\nYour ColdMail SMTP delivery configuration is working perfectly for {from_email}.",
         unsubscribe_url="#",
         user_id=u_id
     )
@@ -1017,7 +1209,7 @@ def test_smtp_connection(req: TestSmtpRequest, user: dict = Depends(verify_authe
     if success:
         return {"status": "success", "message": f"Test email sent successfully to {req.test_email}!"}
     else:
-        raise HTTPException(status_code=500, detail=f"Email Handshake Failed: {err_msg}")
+        raise HTTPException(status_code=500, detail=f"SMTP Handshake Failed: {err_msg}")
 
 # --- 7. Tracking Pixel & Unsubscribe Webhooks ---
 # 1x1 Transparent GIF Byte constant
@@ -1207,7 +1399,7 @@ def test_specific_smtp(acc_id: int, req: TestSmtpRequest, user: dict = Depends(v
 
 # --- 10. Campaign Sequence Steps ---
 @router.get("/campaigns/{campaign_id}/steps")
-def get_campaign_steps(campaign_id: int):
+def get_campaign_steps(campaign_id: int, user: dict = Depends(verify_authenticated_user)):
     conn = get_db()
     cursor = conn.cursor()
     if IS_POSTGRES:
@@ -1219,7 +1411,7 @@ def get_campaign_steps(campaign_id: int):
     return rows
 
 @router.post("/campaigns/{campaign_id}/steps")
-def create_or_update_step(campaign_id: int, step: CampaignStepCreate):
+def create_or_update_step(campaign_id: int, step: CampaignStepCreate, user: dict = Depends(verify_authenticated_user)):
     conn = get_db()
     cursor = conn.cursor()
     if IS_POSTGRES:
@@ -1243,7 +1435,7 @@ def create_or_update_step(campaign_id: int, step: CampaignStepCreate):
     return {"status": "success", "message": f"Step {step.step_number} saved"}
 
 @router.delete("/campaigns/{campaign_id}/steps/{step_id}")
-def delete_campaign_step(campaign_id: int, step_id: int):
+def delete_campaign_step(campaign_id: int, step_id: int, user: dict = Depends(verify_authenticated_user)):
     conn = get_db()
     cursor = conn.cursor()
     if IS_POSTGRES:
@@ -1253,4 +1445,298 @@ def delete_campaign_step(campaign_id: int, step_id: int):
     conn.commit()
     conn.close()
     return {"status": "success", "message": "Step deleted"}
+
+# --- 11. Contact Lists & Audience Segments API ---
+@router.get("/contact-lists")
+def get_contact_lists(user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("""
+            SELECT cl.id, cl.name, cl.description, cl.created_at, COUNT(cli.id) as contact_count
+            FROM contact_lists cl
+            LEFT JOIN contact_list_items cli ON cl.id = cli.list_id
+            WHERE cl.user_id = %s
+            GROUP BY cl.id
+            ORDER BY cl.id DESC
+        """, (u_id,))
+    else:
+        cursor.execute("""
+            SELECT cl.id, cl.name, cl.description, cl.created_at, COUNT(cli.id) as contact_count
+            FROM contact_lists cl
+            LEFT JOIN contact_list_items cli ON cl.id = cli.list_id
+            WHERE cl.user_id = ?
+            GROUP BY cl.id
+            ORDER BY cl.id DESC
+        """, (u_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+@router.post("/contact-lists")
+def create_contact_list(payload: ContactListCreate, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="List name cannot be empty")
+    
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("""
+            INSERT INTO contact_lists (user_id, name, description)
+            VALUES (%s, %s, %s)
+        """, (u_id, name, (payload.description or "").strip()))
+    else:
+        cursor.execute("""
+            INSERT INTO contact_lists (user_id, name, description)
+            VALUES (?, ?, ?)
+        """, (u_id, name, (payload.description or "").strip()))
+    conn.commit()
+    new_id = cursor.lastrowid
+    conn.close()
+    return {"status": "success", "id": new_id, "name": name, "message": "Contact list created successfully"}
+
+@router.get("/contact-lists/{list_id}")
+def get_contact_list_detail(list_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("SELECT * FROM contact_lists WHERE id = %s AND user_id = %s", (list_id, u_id))
+    else:
+        cursor.execute("SELECT * FROM contact_lists WHERE id = ? AND user_id = ?", (list_id, u_id))
+    list_row = cursor.fetchone()
+    if not list_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Contact list not found")
+    list_dict = dict(list_row)
+
+    if IS_POSTGRES:
+        cursor.execute("""
+            SELECT c.* 
+            FROM contact_list_items cli
+            JOIN contacts c ON cli.contact_id = c.id
+            WHERE cli.list_id = %s AND cli.user_id = %s
+            ORDER BY c.id DESC
+        """, (list_id, u_id))
+    else:
+        cursor.execute("""
+            SELECT c.* 
+            FROM contact_list_items cli
+            JOIN contacts c ON cli.contact_id = c.id
+            WHERE cli.list_id = ? AND cli.user_id = ?
+            ORDER BY c.id DESC
+        """, (list_id, u_id))
+    contacts = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return {"list": list_dict, "contacts": contacts, "count": len(contacts)}
+
+@router.delete("/contact-lists/{list_id}")
+def delete_contact_list(list_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("DELETE FROM contact_list_items WHERE list_id = %s AND user_id = %s", (list_id, u_id))
+        cursor.execute("DELETE FROM contact_lists WHERE id = %s AND user_id = %s", (list_id, u_id))
+    else:
+        cursor.execute("DELETE FROM contact_list_items WHERE list_id = ? AND user_id = ?", (list_id, u_id))
+        cursor.execute("DELETE FROM contact_lists WHERE id = ? AND user_id = ?", (list_id, u_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Contact list deleted successfully"}
+
+@router.post("/contact-lists/{list_id}/contacts")
+def add_contacts_to_list(list_id: int, payload: ContactListAddMembers, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    if not payload.contact_ids:
+        return {"status": "success", "added": 0}
+
+    conn = get_db()
+    cursor = conn.cursor()
+    # Verify list ownership
+    if IS_POSTGRES:
+        cursor.execute("SELECT id FROM contact_lists WHERE id = %s AND user_id = %s", (list_id, u_id))
+    else:
+        cursor.execute("SELECT id FROM contact_lists WHERE id = ? AND user_id = ?", (list_id, u_id))
+    if not cursor.fetchone():
+        conn.close()
+        raise HTTPException(status_code=404, detail="Contact list not found")
+
+    items = [(u_id, list_id, cid) for cid in payload.contact_ids]
+    CHUNK_SIZE = 1000
+    for i in range(0, len(items), CHUNK_SIZE):
+        chunk = items[i:i + CHUNK_SIZE]
+        if IS_POSTGRES:
+            cursor.executemany("""
+                INSERT INTO contact_list_items (user_id, list_id, contact_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (list_id, contact_id) DO NOTHING
+            """, chunk)
+        else:
+            cursor.executemany("""
+                INSERT OR IGNORE INTO contact_list_items (user_id, list_id, contact_id)
+                VALUES (?, ?, ?)
+            """, chunk)
+
+    conn.commit()
+    conn.close()
+    return {"status": "success", "added": len(payload.contact_ids)}
+
+@router.delete("/contact-lists/{list_id}/contacts/{contact_id}")
+def remove_contact_from_list(list_id: int, contact_id: int, user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    conn = get_db()
+    cursor = conn.cursor()
+    if IS_POSTGRES:
+        cursor.execute("DELETE FROM contact_list_items WHERE list_id = %s AND contact_id = %s AND user_id = %s", (list_id, contact_id, u_id))
+    else:
+        cursor.execute("DELETE FROM contact_list_items WHERE list_id = ? AND contact_id = ? AND user_id = ?", (list_id, contact_id, u_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Contact removed from list"}
+
+@router.post("/contact-lists/{list_id}/upload-csv")
+async def upload_csv_to_list(list_id: int, file: UploadFile = File(...), user: dict = Depends(verify_authenticated_user)):
+    u_id = user.get("user_id", "default")
+    if not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Only CSV files are supported.")
+
+    conn = get_db()
+    cursor = conn.cursor()
+
+    if IS_POSTGRES:
+        cursor.execute("SELECT id FROM contact_lists WHERE id = %s AND user_id = %s", (list_id, u_id))
+    else:
+        cursor.execute("SELECT id FROM contact_lists WHERE id = ? AND user_id = ?", (list_id, u_id))
+    if not cursor.fetchone():
+        conn.close()
+        raise HTTPException(status_code=404, detail="Contact list not found")
+
+    content = await file.read()
+    decoded = content.decode("utf-8-sig", errors="ignore")
+    reader = csv.DictReader(io.StringIO(decoded))
+
+    imported_count = 0
+    skipped_count = 0
+    email_regex = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
+    imported_contact_ids = []
+
+    for row in reader:
+        email = None
+        for k, v in row.items():
+            if k and "email" in k.lower() and v and "@" in str(v):
+                email = str(v).strip().lower()
+                break
+        if not email:
+            for v in row.values():
+                if v and "@" in str(v):
+                    m = email_regex.search(str(v))
+                    if m:
+                        email = m.group(0).lower()
+                        break
+
+        if not email or "@" not in email:
+            skipped_count += 1
+            continue
+
+        def get_val(keys: list) -> str:
+            for key in keys:
+                for rk, rv in row.items():
+                    if rk and key in rk.lower() and rv:
+                        return str(rv).strip()
+            return ""
+
+        first_name = get_val(["first name", "firstname", "first_name", "fname"])
+        last_name = get_val(["last name", "lastname", "last_name", "lname"])
+        if not first_name:
+            full_name = get_val(["name", "full name", "fullname"])
+            if full_name:
+                parts = full_name.split(" ", 1)
+                first_name = parts[0]
+                if len(parts) > 1 and not last_name:
+                    last_name = parts[1]
+
+        company_name = get_val(["company", "company name", "organization", "org", "business", "employer"])
+        title = get_val(["title", "job title", "role", "position", "occupation"])
+        phone = get_val(["phone", "phone number", "tel", "telephone", "mobile", "cell"])
+        stage = get_val(["stage", "lead stage", "status"]) or "Lead"
+        linkedin_url = get_val(["linkedin", "linkedin url", "linkedin profile", "profile url"])
+
+        try:
+            if IS_POSTGRES:
+                cursor.execute("SELECT id FROM contacts WHERE user_id = %s AND email = %s", (u_id, email))
+            else:
+                cursor.execute("SELECT id FROM contacts WHERE user_id = ? AND email = ?", (u_id, email))
+            existing = cursor.fetchone()
+
+            if existing:
+                c_id = existing[0] if not isinstance(existing, dict) else existing["id"]
+                if IS_POSTGRES:
+                    cursor.execute("""
+                        UPDATE contacts 
+                        SET first_name = COALESCE(NULLIF(%s, ''), first_name),
+                            last_name = COALESCE(NULLIF(%s, ''), last_name),
+                            company_name = COALESCE(NULLIF(%s, ''), company_name),
+                            title = COALESCE(NULLIF(%s, ''), title),
+                            phone = COALESCE(NULLIF(%s, ''), phone),
+                            stage = COALESCE(NULLIF(%s, ''), stage),
+                            linkedin_url = COALESCE(NULLIF(%s, ''), linkedin_url)
+                        WHERE id = %s
+                    """, (first_name, last_name, company_name, title, phone, stage, linkedin_url, c_id))
+                else:
+                    cursor.execute("""
+                        UPDATE contacts 
+                        SET first_name = CASE WHEN ? != '' THEN ? ELSE first_name END,
+                            last_name = CASE WHEN ? != '' THEN ? ELSE last_name END,
+                            company_name = CASE WHEN ? != '' THEN ? ELSE company_name END,
+                            title = CASE WHEN ? != '' THEN ? ELSE title END,
+                            phone = CASE WHEN ? != '' THEN ? ELSE phone END,
+                            stage = CASE WHEN ? != '' THEN ? ELSE stage END,
+                            linkedin_url = CASE WHEN ? != '' THEN ? ELSE linkedin_url END
+                        WHERE id = ?
+                    """, (first_name, first_name, last_name, last_name, company_name, company_name, title, title, phone, phone, stage, stage, linkedin_url, linkedin_url, c_id))
+            else:
+                if IS_POSTGRES:
+                    cursor.execute("""
+                        INSERT INTO contacts (user_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url, mx_valid)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+                    """, (u_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url))
+                else:
+                    cursor.execute("""
+                        INSERT INTO contacts (user_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url, mx_valid)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """, (u_id, first_name, last_name, email, company_name, title, phone, stage, linkedin_url))
+                c_id = cursor.lastrowid
+
+            imported_contact_ids.append(c_id)
+            imported_count += 1
+        except Exception:
+            skipped_count += 1
+
+    # Bulk insert into contact_list_items
+    if imported_contact_ids:
+        items = [(u_id, list_id, cid) for cid in imported_contact_ids]
+        CHUNK_SIZE = 1000
+        for i in range(0, len(items), CHUNK_SIZE):
+            chunk = items[i:i + CHUNK_SIZE]
+            if IS_POSTGRES:
+                cursor.executemany("""
+                    INSERT INTO contact_list_items (user_id, list_id, contact_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (list_id, contact_id) DO NOTHING
+                """, chunk)
+            else:
+                cursor.executemany("""
+                    INSERT OR IGNORE INTO contact_list_items (user_id, list_id, contact_id)
+                    VALUES (?, ?, ?)
+                """, chunk)
+
+    conn.commit()
+    conn.close()
+
+    return {"status": "success", "imported": imported_count, "skipped": skipped_count, "list_id": list_id}
+
 

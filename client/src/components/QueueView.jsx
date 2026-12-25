@@ -101,7 +101,7 @@ export default function QueueView() {
       <div className="glass-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '16px' }}>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            {['', 'pending', 'sent', 'failed'].map((st) => (
+            {['', 'pending', 'processing', 'sent', 'failed', 'uncertain', 'skipped'].map((st) => (
               <button
                 key={st}
                 onClick={() => setStatusFilter(st)}
@@ -166,9 +166,9 @@ export default function QueueView() {
                         <span style={{ color: '#4EBA9B' }}>
                           Sent: {item.sent_at?.slice(0, 19).replace('T', ' ')}
                         </span>
-                      ) : item.send_status === 'failed' ? (
+                      ) : ['failed', 'uncertain', 'skipped'].includes(item.send_status) ? (
                         <span style={{ color: '#FC8181' }}>
-                          Failed: {item.sent_at?.slice(0, 19).replace('T', ' ') || 'Error'}
+                          {item.error_message || item.send_status}
                         </span>
                       ) : (
                         <span style={{ color: '#F6AD55', fontWeight: 600 }}>

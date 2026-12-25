@@ -16,7 +16,7 @@ IS_POSTGRES = DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith(
 
 if IS_POSTGRES:
     import psycopg2
-    from psycopg2.extras import RealDictCursor
+    from psycopg2.extras import RealDictCursor, execute_batch
 
     class PostgresCursorWrapper:
         def __init__(self, cursor):
@@ -55,9 +55,9 @@ if IS_POSTGRES:
             clean_query = query.strip()
             if '?' in clean_query:
                 clean_query = clean_query.replace('?', '%s')
-            if vars_list is not None:
-                return self._cursor.executemany(clean_query, vars_list)
-            return self._cursor.executemany(clean_query)
+            if vars_list:
+                return execute_batch(self._cursor, clean_query, vars_list, page_size=1000)
+            return None
 
         def fetchone(self):
             return self._cursor.fetchone()
@@ -104,7 +104,7 @@ if IS_POSTGRES:
 def get_db():
     if IS_POSTGRES:
         pg_url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-        raw_conn = psycopg2.connect(pg_url, cursor_factory=RealDictCursor)
+        raw_conn = psycopg2.connect(pg_url, cursor_factory=RealDictCursor, connect_timeout=10)
         return PostgresConnWrapper(raw_conn)
     else:
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -117,6 +117,9 @@ def init_db():
     cursor = conn.cursor()
     
     if IS_POSTGRES:
+        # Fail clearly on a blocked schema migration rather than hanging deployment.
+        cursor.execute("SET lock_timeout = '5s'")
+        cursor.execute("SET statement_timeout = '20s'")
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS contacts (
             id SERIAL PRIMARY KEY,
@@ -148,6 +151,7 @@ def init_db():
             track_opens INTEGER DEFAULT 1,
             attachment_filename TEXT,
             attachment_path TEXT,
+            target_list_ids TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
@@ -209,6 +213,21 @@ def init_db():
             subject TEXT NOT NULL,
             body_html TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS contact_lists (
+            id SERIAL PRIMARY KEY,
+            user_id TEXT DEFAULT 'default',
+            name TEXT NOT NULL,
+            description TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS contact_list_items (
+            id SERIAL PRIMARY KEY,
+            user_id TEXT DEFAULT 'default',
+            list_id INTEGER NOT NULL REFERENCES contact_lists(id) ON DELETE CASCADE,
+            contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT uq_list_contact UNIQUE (list_id, contact_id)
         );
         """)
     else:
@@ -246,6 +265,7 @@ def init_db():
             track_opens INTEGER DEFAULT 1,
             attachment_filename TEXT,
             attachment_path TEXT,
+            target_list_ids TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -310,7 +330,7 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """)
-        cursor.execute("""
+        cursor.executescript("""
         CREATE TABLE IF NOT EXISTS campaign_steps (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             campaign_id INTEGER NOT NULL,
@@ -319,41 +339,104 @@ def init_db():
             subject TEXT NOT NULL,
             body_html TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS contact_lists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT DEFAULT 'default',
+            name TEXT NOT NULL,
+            description TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS contact_list_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT DEFAULT 'default',
+            list_id INTEGER NOT NULL,
+            contact_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (list_id) REFERENCES contact_lists (id) ON DELETE CASCADE,
+            FOREIGN KEY (contact_id) REFERENCES contacts (id) ON DELETE CASCADE,
+            UNIQUE(list_id, contact_id)
         )
         """)
 
     conn.commit()
 
     # Multi-tenant user_id column migrations for existing databases
-    for table_name in ["contacts", "campaigns", "campaign_contacts", "unsubscribes", "logs", "settings"]:
-        try:
-            cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN user_id TEXT DEFAULT 'default';")
-        except Exception:
-            pass
+    if IS_POSTGRES:
+        for table_name in ["contacts", "campaigns", "campaign_contacts", "unsubscribes", "logs", "settings"]:
+            try:
+                cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS user_id TEXT DEFAULT 'default';")
+                conn.commit()
+            except Exception:
+                conn.rollback()
 
-    try:
-        cursor.execute("ALTER TABLE campaign_contacts ADD COLUMN scheduled_time TIMESTAMP;")
-    except Exception:
-        pass
+        for col_def in [
+            "ALTER TABLE campaign_contacts ADD COLUMN IF NOT EXISTS scheduled_time TIMESTAMP;",
+            "ALTER TABLE campaign_contacts ADD COLUMN IF NOT EXISTS step_number INTEGER DEFAULT 1;",
+            "ALTER TABLE campaign_contacts ADD COLUMN IF NOT EXISTS next_step_at TIMESTAMP;",
+            "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS target_list_ids TEXT;"
+        ]:
+            try:
+                cursor.execute(col_def)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+    else:
+        for table_name in ["contacts", "campaigns", "campaign_contacts", "unsubscribes", "logs", "settings"]:
+            try:
+                cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN user_id TEXT DEFAULT 'default';")
+            except Exception:
+                pass
 
-    try:
-        cursor.execute("ALTER TABLE campaign_contacts ADD COLUMN step_number INTEGER DEFAULT 1;")
-    except Exception:
-        pass
-
-    try:
-        cursor.execute("ALTER TABLE campaign_contacts ADD COLUMN next_step_at TIMESTAMP;")
-    except Exception:
-        pass
+        for col_def in [
+            "ALTER TABLE campaign_contacts ADD COLUMN scheduled_time TIMESTAMP;",
+            "ALTER TABLE campaign_contacts ADD COLUMN step_number INTEGER DEFAULT 1;",
+            "ALTER TABLE campaign_contacts ADD COLUMN next_step_at TIMESTAMP;",
+            "ALTER TABLE campaigns ADD COLUMN target_list_ids TEXT;"
+        ]:
+            try:
+                cursor.execute(col_def)
+            except Exception:
+                pass
 
     conn.commit()
+
+    # Durable worker claims and attachment storage (both database engines).
+    for column in ("worker_token TEXT", "worker_claimed_at TIMESTAMP"):
+        try:
+            clause = "IF NOT EXISTS " if IS_POSTGRES else ""
+            cursor.execute(f"ALTER TABLE campaign_contacts ADD COLUMN {clause}{column}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+    cursor.execute("""CREATE TABLE IF NOT EXISTS stored_attachments (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL, filename TEXT NOT NULL,
+        content_b64 TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.commit()
+
+    # Performance Indexes for fast sequence queuing and contact filtering
+    indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_cc_camp_status ON campaign_contacts(campaign_id, status);",
+        "CREATE INDEX IF NOT EXISTS idx_cc_user_camp ON campaign_contacts(user_id, campaign_id);",
+        "CREATE INDEX IF NOT EXISTS idx_cc_contact ON campaign_contacts(contact_id);",
+        "CREATE INDEX IF NOT EXISTS idx_contacts_user_email ON contacts(user_id, email);",
+        "CREATE INDEX IF NOT EXISTS idx_contacts_user_valid ON contacts(user_id, mx_valid, is_unsubscribed);",
+        "CREATE INDEX IF NOT EXISTS idx_cli_list_contact ON contact_list_items(list_id, contact_id);",
+        "CREATE INDEX IF NOT EXISTS idx_cli_user_list ON contact_list_items(user_id, list_id);"
+    ]
+    for idx_sql in indexes:
+        try:
+            cursor.execute(idx_sql)
+            conn.commit()
+        except Exception:
+            if IS_POSTGRES:
+                conn.rollback()
+
     conn.close()
-    
-    # Recalculate schedule times for existing pending queue items
-    recalculate_all_pending_schedules()
 
 def recalculate_queue_schedule_times(campaign_id: int):
-    """Calculates and stores estimated scheduled execution times for pending contacts in a campaign."""
+    """Calculates and stores estimated scheduled execution times for pending contacts using fast batch updates."""
     conn = get_db()
     cursor = conn.cursor()
 
@@ -401,16 +484,25 @@ def recalculate_queue_schedule_times(campaign_id: int):
         """, (campaign_id,))
 
     pending_items = cursor.fetchall()
+    if not pending_items:
+        conn.close()
+        return
 
+    batch_updates = []
     for idx, item in enumerate(pending_items):
         cc_id = item["id"] if isinstance(item, dict) or hasattr(item, "__getitem__") else item[0]
         calc_dt = base_dt + datetime.timedelta(seconds=idx * avg_delay)
         calc_str = calc_dt.strftime("%Y-%m-%d %H:%M:%S")
+        batch_updates.append((calc_str, cc_id))
 
+    # Fast chunked executemany
+    CHUNK_SIZE = 500
+    for i in range(0, len(batch_updates), CHUNK_SIZE):
+        chunk = batch_updates[i:i + CHUNK_SIZE]
         if IS_POSTGRES:
-            cursor.execute("UPDATE campaign_contacts SET scheduled_time = %s WHERE id = %s", (calc_str, cc_id))
+            cursor.executemany("UPDATE campaign_contacts SET scheduled_time = %s WHERE id = %s", chunk)
         else:
-            cursor.execute("UPDATE campaign_contacts SET scheduled_time = ? WHERE id = ?", (calc_str, cc_id))
+            cursor.executemany("UPDATE campaign_contacts SET scheduled_time = ? WHERE id = ?", chunk)
 
     conn.commit()
     conn.close()
