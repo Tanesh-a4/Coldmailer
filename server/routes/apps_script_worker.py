@@ -6,7 +6,7 @@ import secrets
 from urllib.parse import quote
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
-from server.auth import get_admin_credentials, verify_authenticated_user
+from server.auth import get_admin_credentials, verify_authenticated_user, clerk_mode, clerk_configured, clerk_data_user_id
 from server.database import get_db, get_setting, set_setting, IS_POSTGRES
 from server.services.anti_spam import personalize_template, append_unsubscribe_footer, html_to_plain_text
 from server.services.attachments import read_attachment
@@ -15,14 +15,19 @@ router = APIRouter(prefix="/api/worker", tags=["Apps Script worker"])
 PROVIDER = "google_apps_script"
 
 def owner():
+    if clerk_mode():
+        return clerk_data_user_id()
     return os.getenv("WORKER_USER_ID") or get_admin_credentials()["username"]
 
 def enabled(user_id):
     return get_setting("EMAIL_PROVIDER", "smtp", user_id=user_id) == PROVIDER
 
 def configured():
-    return (len(os.getenv("WORKER_SECRET", "")) >= 32 and len(os.getenv("JWT_SECRET", "")) >= 32
-            and get_admin_credentials()["password"] not in ("", "admin123"))
+    if len(os.getenv("WORKER_SECRET", "")) < 32:
+        return False
+    if clerk_mode():
+        return clerk_configured()
+    return (len(os.getenv("JWT_SECRET", "")) >= 32 and get_admin_credentials()["password"] not in ("", "admin123"))
 
 def authenticate(authorization: str = Header(default="")):
     secret = os.getenv("WORKER_SECRET", "")

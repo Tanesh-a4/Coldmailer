@@ -31,3 +31,9 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
+      - key: CLERK_ISSUER
+        sync: false
+      - key: CLERK_OWNER_USER_ID
+        sync: false
+      - key: CLERK_AUTHORIZED_PARTIES
+        sync: false

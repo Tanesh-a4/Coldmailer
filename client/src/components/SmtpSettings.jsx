@@ -103,6 +103,7 @@ export default function SmtpSettings() {
     try {
       const res = await fetch(`${API_BASE}/api/settings`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Unable to load settings");
 
       setEmailProvider(data.email_provider || 'smtp');
       const host = data.smtp_host || data.SMTP_HOST;
@@ -127,7 +128,7 @@ export default function SmtpSettings() {
       const currentAdmin = localStorage.getItem('coldmail_username') || 'admin';
       setNewUsername(currentAdmin);
     } catch (err) {
-      console.error('Error fetching settings:', err);
+      setStatusMsg({ type: 'error', text: err.message });
     } finally {
       setLoading(false);
     }
@@ -183,8 +184,9 @@ export default function SmtpSettings() {
   const checkWorker = async () => {
     try {
       const res = await fetch(`${API_BASE}/api/worker/status`);
-      if (!res.ok) throw new Error('Worker status unavailable');
-      setWorkerStatus(await res.json());
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Worker status unavailable');
+      setWorkerStatus(data);
     } catch (err) { setStatusMsg({type: 'error', text: err.message}); }
   };
 
@@ -680,8 +682,8 @@ export default function SmtpSettings() {
             </button>
           </div>
 
-          {/* Change Admin Password */}
-          <div className="glass-card">
+          {/* Change Admin Password (local authentication only) */}
+          {!import.meta.env.VITE_CLERK_PUBLISHABLE_KEY && <div className="glass-card">
             <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '8px' }}>Change Admin Credentials</h3>
             <p style={{ fontSize: '0.8rem', color: '#94a3b8', marginBottom: '16px' }}>
               Update username & password for dashboard login.
@@ -721,7 +723,7 @@ export default function SmtpSettings() {
                 <Key size={16} /> Update Login Credentials
               </button>
             </form>
-          </div>
+          </div>}
         </div>
       </div>
 

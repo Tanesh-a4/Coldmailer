@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { ClerkProvider, SignedIn, SignedOut } from '@clerk/clerk-react';
+import React, { useState, useEffect, useLayoutEffect } from 'react';
+import { ClerkProvider, SignedIn, SignedOut, useAuth } from '@clerk/clerk-react';
 import { Menu, MailCheck } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import DashboardView from './components/DashboardView';
@@ -47,7 +47,7 @@ const getInitialView = () => {
   return 'app';
 };
 
-function MainAppContent() {
+function MainAppContent({ getClerkToken = null }) {
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     return !!localStorage.getItem('coldmail_auth_token');
   });
@@ -56,47 +56,35 @@ function MainAppContent() {
   const [editingCampaignId, setEditingCampaignId] = useState(null);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
 
-  useEffect(() => {
-    // Intercept native fetch to attach Authorization header automatically for /api/ backend requests
+  useLayoutEffect(() => {
     const originalFetch = window.fetch;
-    window.fetch = async (...args) => {
-      let [resource, config] = args;
-      const urlString = typeof resource === 'string' 
-        ? resource 
-        : resource instanceof URL 
-        ? resource.href 
-        : resource?.url || '';
-
-      // Only attach internal JWT token to backend /api/ requests
-      if (urlString.includes('/api/') && !urlString.includes('/api/auth/login')) {
-        const token = localStorage.getItem('coldmail_auth_token');
+    const backend = new URL(import.meta.env.VITE_API_URL || 'http://localhost:8000', window.location.href);
+    const wrappedFetch = async (resource, config) => {
+      const url = new URL(typeof resource === 'string' ? resource : resource instanceof URL ? resource.href : resource.url, window.location.href);
+      const isApi = url.origin === backend.origin && url.pathname.startsWith('/api/') && url.pathname !== '/api/auth/login';
+      if (isApi) {
+        // Fresh Clerk tokens expire quickly, so retrieve one on each request.
+        const token = getClerkToken ? await getClerkToken() : localStorage.getItem('coldmail_auth_token');
         if (token) {
-          config = config || {};
-          config.headers = config.headers || {};
-          if (config.headers instanceof Headers) {
-            if (!config.headers.has('Authorization')) {
-              config.headers.append('Authorization', `Bearer ${token}`);
-            }
-          } else if (Array.isArray(config.headers)) {
-            config.headers.push(['Authorization', `Bearer ${token}`]);
-          } else {
-            config.headers['Authorization'] = `Bearer ${token}`;
-          }
+          const headers = new Headers(config?.headers || (resource instanceof Request ? resource.headers : undefined));
+          headers.set('Authorization', `Bearer ${token}`);
+          config = { ...config, headers };
         }
       }
-
-      const response = await originalFetch(resource, config);
-      if (response.status === 401 && urlString.includes('/api/') && !urlString.includes('/api/auth/login')) {
+      const response = await originalFetch.call(window, resource, config);
+      if (response.status === 401 && isApi && !getClerkToken) {
         localStorage.removeItem('coldmail_auth_token');
         setIsAuthenticated(false);
-        if (!CLERK_PUBLISHABLE_KEY) {
-          setCurrentView('login');
-          window.location.hash = '#login';
-        }
+        setCurrentView('login');
+        window.location.hash = '#login';
       }
       return response;
     };
+    window.fetch = wrappedFetch;
+    return () => { if (window.fetch === wrappedFetch) window.fetch = originalFetch; };
+  }, [getClerkToken]);
 
+  useEffect(() => {
     const token = localStorage.getItem('coldmail_auth_token');
     if (token) {
       setIsAuthenticated(true);
@@ -322,11 +310,17 @@ function MainAppContent() {
   );
 }
 
+function ClerkWorkspace() {
+  const { getToken, isLoaded } = useAuth();
+  if (!isLoaded) return <div style={{ padding: 24 }}>Loading sign-in...</div>;
+  return <MainAppContent getClerkToken={getToken} />;
+}
+
 export default function App() {
   if (CLERK_PUBLISHABLE_KEY) {
     return (
       <ClerkProvider publishableKey={CLERK_PUBLISHABLE_KEY}>
-        <MainAppContent />
+        <ClerkWorkspace />
       </ClerkProvider>
     );
   }

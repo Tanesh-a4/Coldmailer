@@ -16,7 +16,7 @@ from server.services.email_worker import worker, send_single_email
 from server.services.attachments import store_attachment, MAX_ATTACHMENT_BYTES
 from server.routes.apps_script_worker import enabled, configured, owner, PROVIDER
 from server.services.ai_service import generate_icebreaker, improve_email_copy, generate_subject_lines, generate_followup
-from server.auth import create_access_token, get_admin_credentials, verify_authenticated_user
+from server.auth import create_access_token, get_admin_credentials, verify_authenticated_user, clerk_mode
 
 router = APIRouter(prefix="/api")
 
@@ -144,6 +144,8 @@ class AiFollowupRequest(BaseModel):
 # --- 0. Authentication Routes ---
 @router.post("/auth/login")
 def login(req: LoginRequest):
+    if clerk_mode():
+        raise HTTPException(status_code=403, detail="This deployment uses Clerk sign-in.")
     creds = get_admin_credentials()
     if req.username == creds["username"] and req.password == creds["password"]:
         token = create_access_token(req.username)
@@ -157,6 +159,8 @@ def get_current_user(user: dict = Depends(verify_authenticated_user)):
 
 @router.post("/auth/change-password")
 def change_password(req: ChangePasswordRequest, user: dict = Depends(verify_authenticated_user)):
+    if clerk_mode():
+        raise HTTPException(status_code=403, detail="Manage your sign-in credentials through Clerk.")
     if not req.new_username.strip() or not req.new_password.strip():
         raise HTTPException(status_code=400, detail="Username and password cannot be empty.")
     set_setting("ADMIN_USERNAME", req.new_username.strip())
@@ -1161,7 +1165,7 @@ def save_smtp_settings(settings: SmtpSettingsModel, user: dict = Depends(verify_
     if settings.email_provider not in ("smtp", PROVIDER):
         raise HTTPException(status_code=400, detail="Unsupported email provider.")
     if settings.email_provider == PROVIDER and (not configured() or u_id != owner()):
-        raise HTTPException(status_code=400, detail="Configure WORKER_SECRET, JWT_SECRET and a strong admin password on Render first.")
+        raise HTTPException(status_code=400, detail="Configure WORKER_SECRET and the authentication settings on Render first. For Clerk, set CLERK_ISSUER and CLERK_OWNER_USER_ID.")
     set_setting("SMTP_HOST", settings.smtp_host or "smtp.gmail.com", user_id=u_id)
     set_setting("SMTP_PORT", str(settings.smtp_port or 587), user_id=u_id)
     set_setting("SMTP_USER", settings.smtp_user or "", user_id=u_id)
